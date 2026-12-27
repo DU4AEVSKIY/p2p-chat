@@ -4,7 +4,7 @@
 //! с постоянным `SecretKey` из `Storage`, а на главном потоке — `eframe::run_native`.
 //! Дополнительно инициализирует аудио-движок (rodio + cpal) и передаёт
 //! его handle и канал голосовых кадров в сеть и UI.
-
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
 mod audio;
 mod channels;
@@ -26,21 +26,42 @@ use crate::network::run_network;
 use crate::storage::Storage;
 
 fn main() -> Result<()> {
-    // --- 1. Постоянный SecretKey из Storage ---------------------------------
-    let secret_key: [u8; 32] = {
+        // --- 1. Постоянный SecretKey и настройки аудио из Storage ----------------
+    let (
+        secret_key,
+        input_device,
+        output_device,
+        output_volume,
+        noise_gate,
+        mic_gain,
+        echo_cancel,
+    ) = {
         let mut storage = Storage::open_default()?;
-        storage.get_or_init_secret_key()?
+        let key = storage.get_or_init_secret_key()?;
+        (
+            key,
+            storage.input_device(),
+            storage.output_device(),
+            storage.output_volume(),
+            storage.noise_gate(),
+            storage.mic_gain(),
+            storage.echo_cancel(),
+        )
     };
 
     // --- 2. Каналы UI ↔ сеть -------------------------------------------------
     let (ui_tx, ui_rx, net_tx, net_rx) = create_channels();
 
     // --- 3. Аудио-движок -----------------------------------------------------
-    // Канал, по которому cpal-колбэк шлёт готовые голосовые кадры (640 байт).
-    // Буфер 64 — достаточно для 1.28 сек запаса (20 мс × 64), не копит лишнего.
     let (voice_tx, voice_rx) = mpsc::channel::<Vec<u8>>(64);
     let audio_flags = AudioFlags::new();
-    let audio_handle = start_audio_engine(voice_tx, audio_flags.clone());
+    audio_flags.set_output_volume(output_volume);
+    audio_flags.set_noise_gate(noise_gate);
+    audio_flags.set_mic_gain(mic_gain);
+    audio_flags.set_echo_cancel(echo_cancel);
+    let audio_handle =
+        start_audio_engine(voice_tx, audio_flags, input_device, output_device);
+
 
     // --- 4. Tokio runtime в фоне ---------------------------------------------
     let rt = Runtime::new()?;

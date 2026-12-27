@@ -195,10 +195,14 @@ fn short_id_string(id: &str) -> String {
 /// Обработчик входящих медиа-соединений по `MEDIA_ALPN`.
 ///
 /// Читает QUIC-датаграммы, десериализует `MediaPacket` и для `VoiceFrame`
-/// вызывает `audio_handle.play_pcm16`. `ScreenFrame` пока игнорируется.
+/// воспроизводит звук **только** если `room_name` совпадает с активной
+/// голосовой комнатой (`active_voice_room`). Это защищает от случайного
+/// воспроизведения кадров из чужих комнат/личек, если на один и тот же
+/// узел приходят голосовые потоки из нескольких мест.
 #[derive(Debug)]
 struct MediaProtocol {
     audio_handle: Option<AudioHandle>,
+    active_voice_room: Arc<Mutex<Option<String>>>,
 }
 
 impl ProtocolHandler for MediaProtocol {
@@ -208,6 +212,19 @@ impl ProtocolHandler for MediaProtocol {
                 Ok(bytes) => {
                     match serde_json::from_slice::<MediaPacket>(&bytes) {
                         Ok(MediaPacket::VoiceFrame { room_name, pcm16 }) => {
+                            let is_active = {
+                                let guard = self.active_voice_room.lock().await;
+                                guard.as_deref() == Some(room_name.as_str())
+                            };
+                            if !is_active {
+                                debug!(
+                                    "media: VoiceFrame для '{}' проигнорирован \
+                                     (не активная голосовая комната)",
+                                    room_name
+                                );
+                                continue;
+                            }
+
                             debug!(
                                 "media: получен VoiceFrame для '{}' ({} байт)",
                                 room_name,
@@ -248,29 +265,67 @@ impl ProtocolHandler for MediaProtocol {
 
 /// Отправляет `MediaPacket` указанному пиру через `MEDIA_ALPN`.
 ///
-/// Устанавливает QUIC-соединение, сериализует пакет в JSON, отправляет
-/// датаграммой и закрывает соединение. Для голоса (640 байт) это
-/// допустимо; для больших `ScreenFrame` в будущем нужно будет использовать
-/// потоки (`open_bi`).
+/// Соединения кэшируются в `media_conns`: если уже есть живое
+/// соединение с `peer_id` (`close_reason().is_none()`), используется оно.
+/// Если нет — открывается новое и сохраняется в кэш.
+///
+/// Никаких `sleep`/`close` на каждый кадр: голос идёт на ~50 fps,
+/// постоянное переподключение создавало бы лавину QUIC handshake'ов.
+/// Если `send_datagram` вернул ошибку (соединение успело закрыться),
+/// запись удаляется из кэша — на следующем кадре произойдёт
+/// переподключение.
 async fn send_media_packet(
     endpoint: &Endpoint,
+    media_conns: &Arc<Mutex<HashMap<EndpointId, Connection>>>,
     peer_id: EndpointId,
     packet: &MediaPacket,
 ) -> Result<()> {
-    let conn = endpoint
-        .connect(peer_id, MEDIA_ALPN)
-        .await
-        .with_context(|| format!("connect media к {peer_id}"))?;
+    // 1. Попытаться взять готовое соединение из кэша.
+    let existing = {
+        let guard = media_conns.lock().await;
+        guard.get(&peer_id).cloned()
+    };
 
-    let bytes = serde_json::to_vec(packet).context("сериализация MediaPacket")?;
-conn.send_datagram(bytes.into())
-    .context("send_datagram (media)")?;
-    
-    // Даём датаграмме шанс уйти до закрытия.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    conn.close(0u32.into(), b"bye");
+    let conn = match existing {
+        Some(c) if c.close_reason().is_none() => c,
+        _ => {
+            // 2. Открыть новое соединение и сохранить в кэш.
+            let new_conn = endpoint
+                .connect(peer_id, MEDIA_ALPN)
+                .await
+                .with_context(|| format!("connect media к {peer_id}"))?;
+            let mut guard = media_conns.lock().await;
+            guard.insert(peer_id, new_conn.clone());
+            new_conn
+        }
+    };
+
+    // 3. Сериализовать и отправить датаграммой.
+    let bytes =
+        serde_json::to_vec(packet).context("сериализация MediaPacket")?;
+
+    if let Err(e) = conn.send_datagram(bytes.into()) {
+        warn!("send_datagram (media) к {peer_id}: {e}");
+        // Удаляем соединение из кэша — на следующем кадре переподключимся.
+        let mut guard = media_conns.lock().await;
+        guard.remove(&peer_id);
+        return Err(anyhow::anyhow!("send_datagram: {e}"));
+    }
 
     Ok(())
+}
+
+/// Закрывает все кэшированные медиа-соединения и очищает кэш.
+///
+/// Вызывается при `LeaveVoice`, `Shutdown`, `Kicked`, `LeaveRoom`
+/// (если покидаем активную голосовую комнату).
+async fn close_all_media_conns(
+    media_conns: &Arc<Mutex<HashMap<EndpointId, Connection>>>,
+) {
+    let mut guard = media_conns.lock().await;
+    for (_, conn) in guard.drain() {
+        conn.close(0u32.into(), b"bye");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -528,9 +583,16 @@ async fn run_network_inner(
 
     let gossip = Gossip::builder().spawn(endpoint.clone());
 
+    // --- Общее состояние голоса и медиа-соединений --------------------------
+    let active_voice_room: Arc<Mutex<Option<String>>> =
+        Arc::new(Mutex::new(None));
+    let media_conns: Arc<Mutex<HashMap<EndpointId, Connection>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
     // --- Медиа-протокол (голос, будущий экран) ------------------------------
     let media_protocol = MediaProtocol {
         audio_handle: audio_handle.clone(),
+        active_voice_room: active_voice_room.clone(),
     };
 
     let router = Router::builder(endpoint.clone())
@@ -559,14 +621,10 @@ async fn run_network_inner(
     reconnect_interval
         .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Канал голосовых кадров от cpal. В цикле будем читать из него и
-    // рассылать `MediaPacket::VoiceFrame` пирам активных комнат.
+    // Канал голосовых кадров от cpal.
     let mut voice_rx = voice_rx;
-    // Комната, в голосовом чате которой мы сейчас находимся (Some),
-    // либо None, если мы не в голосе.
-    let mut active_voice_room: Option<String> = None;
 
-        loop {
+    loop {
         tokio::select! {
             Some(cmd) = ui_rx.recv() => {
                 match cmd {
@@ -678,12 +736,16 @@ async fn run_network_inner(
 
                     UiCommand::LeaveRoom { server_name } => {
                         // Если покидаем комнату, в голосе которой сидим —
-                        // выключаем микрофон.
-                        if active_voice_room.as_deref() == Some(server_name.as_str()) {
-                            if let Some(handle) = &audio_handle {
-                                handle.flags().set_in_voice(false);
+                        // выключаем микрофон и рвём все медиа-соединения.
+                        {
+                            let mut guard = active_voice_room.lock().await;
+                            if guard.as_deref() == Some(server_name.as_str()) {
+                                *guard = None;
+                                if let Some(handle) = &audio_handle {
+                                    handle.flags().set_in_voice(false);
+                                }
+                                close_all_media_conns(&media_conns).await;
                             }
-                            active_voice_room = None;
                         }
 
                         if let Some(room) = rooms.remove(&server_name) {
@@ -830,7 +892,10 @@ async fn run_network_inner(
                                     "не удалось разослать VoiceState(true): {e:#}"
                                 );
                             }
-                            active_voice_room = Some(server_name);
+                            {
+                                let mut guard = active_voice_room.lock().await;
+                                *guard = Some(server_name);
+                            }
                             net_tx
                                 .send(NetworkEvent::Status(
                                     "голосовой чат активен".into(),
@@ -864,11 +929,13 @@ async fn run_network_inner(
                                 );
                             }
                         }
-                        if active_voice_room.as_deref()
-                            == Some(server_name.as_str())
                         {
-                            active_voice_room = None;
+                            let mut guard = active_voice_room.lock().await;
+                            if guard.as_deref() == Some(server_name.as_str()) {
+                                *guard = None;
+                            }
                         }
+                        close_all_media_conns(&media_conns).await;
                         net_tx
                             .send(NetworkEvent::Status(
                                 "голосовой чат выключен".into(),
@@ -879,12 +946,15 @@ async fn run_network_inner(
 
                     UiCommand::Shutdown => {
                         info!("получен Shutdown");
-                        if active_voice_room.is_some() {
-                            if let Some(handle) = &audio_handle {
-                                handle.flags().set_in_voice(false);
-                            }
-                            active_voice_room = None;
+                        if let Some(handle) = &audio_handle {
+                            handle.flags().set_in_voice(false);
                         }
+                        {
+                            let mut guard = active_voice_room.lock().await;
+                            *guard = None;
+                        }
+                        close_all_media_conns(&media_conns).await;
+
                         for (_, room) in rooms.drain() {
                             room.leave().await;
                         }
@@ -918,13 +988,15 @@ async fn run_network_inner(
                         }
                     }
                     InternalEvent::Kicked { server_name } => {
-                        if active_voice_room.as_deref()
-                            == Some(server_name.as_str())
                         {
-                            if let Some(handle) = &audio_handle {
-                                handle.flags().set_in_voice(false);
+                            let mut guard = active_voice_room.lock().await;
+                            if guard.as_deref() == Some(server_name.as_str()) {
+                                *guard = None;
+                                if let Some(handle) = &audio_handle {
+                                    handle.flags().set_in_voice(false);
+                                }
+                                close_all_media_conns(&media_conns).await;
                             }
-                            active_voice_room = None;
                         }
                         if let Some(room) = rooms.remove(&server_name) {
                             room.leave().await;
@@ -970,9 +1042,14 @@ async fn run_network_inner(
             Some(pcm16) = voice_rx.recv() => {
                 // Кадр от cpal пришёл. Если мы в голосе какой-то комнаты —
                 // рассылаем его каждому онлайн-пиру этой комнаты через
-                // отдельный медиа-протокол.
-                if let Some(ref room_name) = active_voice_room {
-                    if let Some(room) = rooms.get(room_name) {
+                // отдельный медиа-протокол (с кэшем соединений).
+                let room_name_opt: Option<String> = {
+                    let guard = active_voice_room.lock().await;
+                    guard.clone()
+                };
+
+                if let Some(room_name) = room_name_opt {
+                    if let Some(room) = rooms.get(&room_name) {
                         let online_peers: Vec<String> = {
                             let st = room.state.lock().await;
                             st.online_peers.clone()
@@ -987,6 +1064,7 @@ async fn run_network_inner(
                                 peer_id_str.parse::<EndpointId>()
                             {
                                 let endpoint_clone = endpoint.clone();
+                                let media_conns_clone = media_conns.clone();
                                 let room_name_clone = room_name.clone();
                                 let pcm16_clone = pcm16.clone();
                                 tokio::spawn(async move {
@@ -996,14 +1074,13 @@ async fn run_network_inner(
                                     };
                                     if let Err(e) = send_media_packet(
                                         &endpoint_clone,
+                                        &media_conns_clone,
                                         peer_endpoint_id,
                                         &packet,
                                     )
                                     .await
                                     {
-                                        debug!(
-                                            "send_media_packet: {e:#}"
-                                        );
+                                        debug!("send_media_packet: {e:#}");
                                     }
                                 });
                             }

@@ -16,7 +16,7 @@ use eframe::egui;
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::audio::AudioHandle;
+use crate::audio::{list_input_devices, AudioHandle};
 use crate::channels::{NetworkEvent, NetworkEventRx, UiCommand, UiCommandTx};
 use crate::models::{
     ChatMessage, InviteLink, MessageKind, PeerInfo, PendingRequest, RequestKind,
@@ -67,6 +67,15 @@ pub struct MessengerApp {
 
     copy_short_code_on_next_frame: bool,
     scroll_to_bottom: bool,
+        // --- Настройки (модальное окно ⚙) ---------------------------------------
+    show_settings: bool,
+    dark_theme: bool,
+    /// Тема уже применена к `egui::Context` (делается один раз на первом кадре).
+    theme_applied: bool,
+    /// Кэш списка доступных устройств ввода (заполняется при открытии окна).
+    available_inputs: Vec<String>,
+    /// Выбранное устройство ввода (None = по умолчанию).
+    selected_input: Option<String>,
 }
 
 impl MessengerApp {
@@ -80,6 +89,9 @@ impl MessengerApp {
         let nickname = storage
             .get_or_init_nickname()
             .context("инициализация ника")?;
+            let dark_theme = storage.dark_theme();
+            let selected_input = storage.input_device();
+
 
         Ok(Self {
             ui_tx,
@@ -106,6 +118,12 @@ impl MessengerApp {
             status: "готов к подключению".to_string(),
             copy_short_code_on_next_frame: false,
             scroll_to_bottom: false,
+            show_settings: false,
+            dark_theme,
+            theme_applied: false,
+            available_inputs: Vec::new(),
+            selected_input,
+
         })
     }
 
@@ -910,8 +928,9 @@ fn format_time_hhmm(timestamp_ms: u64) -> String {
 }
 
 impl MessengerApp {
-    fn draw_top_panel(&mut self, ui: &mut egui::Ui) {
+        fn draw_top_panel(&mut self, ui: &mut egui::Ui) {
         let mut nickname_apply_clicked = false;
+        let mut open_settings_clicked = false;
 
         egui::Panel::top("top_panel").show(ui, |ui| {
             ui.add_space(4.0);
@@ -928,6 +947,12 @@ impl MessengerApp {
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.small_button("✓").clicked() || enter_pressed {
                     nickname_apply_clicked = true;
+                }
+
+                ui.separator();
+
+                if ui.button("⚙ Настройки").clicked() {
+                    open_settings_clicked = true;
                 }
             });
 
@@ -946,6 +971,11 @@ impl MessengerApp {
 
         if nickname_apply_clicked {
             self.handle_nickname_apply();
+        }
+        if open_settings_clicked {
+            self.show_settings = true;
+            // Обновляем список устройств ввода при открытии окна.
+            self.available_inputs = list_input_devices();
         }
     }
 
@@ -1609,15 +1639,293 @@ impl MessengerApp {
             }
         }
         ui.add_space(2.0);
+}
+    fn draw_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+
+        let mut open = self.show_settings;
+
+        egui::Window::new("Настройки")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                self.draw_settings_body(ui);
+            });
+
+        let was_open = self.show_settings;
+        self.show_settings = open;
+
+        // При закрытии окна настроек выключаем режим «Прослушать себя».
+        if was_open && !self.show_settings {
+            if let Some(handle) = &self.audio_handle {
+                handle.set_self_monitor(false);
+            }
+        }
+    }
+
+    fn draw_settings_body(&mut self, ui: &mut egui::Ui) {
+        // ======================= 1. Внешний вид =========================
+        ui.heading("Внешний вид");
+        ui.add_space(4.0);
+
+        let mut new_dark = self.dark_theme;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut new_dark, true, "Тёмная тема");
+            ui.radio_value(&mut new_dark, false, "Светлая тема");
+        });
+        if new_dark != self.dark_theme {
+            self.dark_theme = new_dark;
+            if new_dark {
+                ui.ctx().set_visuals(egui::Visuals::dark());
+            } else {
+                ui.ctx().set_visuals(egui::Visuals::light());
+            }
+            self.theme_applied = true;
+            if let Err(e) = self.storage.set_dark_theme(new_dark) {
+                warn!("не удалось сохранить тему: {e:#}");
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+
+        // ======================= 2. Аудио ===============================
+        ui.heading("Аудио");
+        ui.add_space(4.0);
+
+        // --- Выбор микрофона ------------------------------------------
+        ui.horizontal(|ui| {
+            ui.label("Микрофон:");
+            let selected_label = self
+                .selected_input
+                .clone()
+                .unwrap_or_else(|| "По умолчанию".to_string());
+
+            egui::ComboBox::from_id_salt("mic_device_combo")
+                .selected_text(selected_label)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    // Пункт «По умолчанию».
+                    let default_selected = self.selected_input.is_none();
+                    if ui
+                        .selectable_label(default_selected, "По умолчанию")
+                        .clicked()
+                        && !default_selected
+                    {
+                        self.selected_input = None;
+                        if let Err(e) = self.storage.set_input_device(None) {
+                            warn!("не удалось сохранить устройство: {e:#}");
+                        }
+                        if let Some(handle) = &self.audio_handle {
+                            handle.restart_capture(None);
+                        }
+                    }
+
+                    // Список доступных устройств.
+                    let inputs = self.available_inputs.clone();
+                    for dev in &inputs {
+                        let selected = self.selected_input.as_deref()
+                            == Some(dev.as_str());
+                        if ui.selectable_label(selected, dev).clicked() && !selected {
+                            self.selected_input = Some(dev.clone());
+                            if let Err(e) =
+                                self.storage.set_input_device(Some(dev.clone()))
+                            {
+                                warn!("не удалось сохранить устройство: {e:#}");
+                            }
+                            if let Some(handle) = &self.audio_handle {
+                                handle.restart_capture(Some(dev.clone()));
+                            }
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // --- Громкость собеседников (0%–200%) -------------------------
+        let mut vol = self
+            .audio_handle
+            .as_ref()
+            .map(|h| h.flags().output_volume())
+            .unwrap_or_else(|| self.storage.output_volume());
+
+        ui.horizontal(|ui| {
+            ui.label("Громкость собеседников:");
+            if ui
+                .add(
+                    egui::Slider::new(&mut vol, 0.0..=2.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .show_value(true),
+                )
+                .changed()
+            {
+                if let Some(handle) = &self.audio_handle {
+                    handle.set_output_volume(vol);
+                }
+                if let Err(e) = self.storage.set_output_volume(vol) {
+                    warn!("не удалось сохранить громкость: {e:#}");
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        // --- Усиление микрофона (50%–500%) ----------------------------
+        let mut gain = self
+            .audio_handle
+            .as_ref()
+            .map(|h| h.flags().mic_gain())
+            .unwrap_or_else(|| self.storage.mic_gain());
+
+        ui.horizontal(|ui| {
+            ui.label("Усиление микрофона:");
+            if ui
+                .add(
+                    egui::Slider::new(&mut gain, 0.5..=7.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .show_value(true),
+                )
+                .changed()
+            {
+                if let Some(handle) = &self.audio_handle {
+                    handle.set_mic_gain(gain);
+                }
+                if let Err(e) = self.storage.set_mic_gain(gain) {
+                    warn!("не удалось сохранить усиление: {e:#}");
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // --- Подавление эха -------------------------------------------
+        let mut echo_cancel = self
+            .audio_handle
+            .as_ref()
+            .map(|h| h.flags().is_echo_cancel())
+            .unwrap_or_else(|| self.storage.echo_cancel());
+
+        if ui
+            .checkbox(&mut echo_cancel, "Подавление эха (для работы без наушников)")
+            .changed()
+        {
+            if let Some(handle) = &self.audio_handle {
+                handle.set_echo_cancel(echo_cancel);
+            }
+            if let Err(e) = self.storage.set_echo_cancel(echo_cancel) {
+                warn!("не удалось сохранить echo_cancel: {e:#}");
+            }
+        }
+
+        // --- Порог шумоподавления (Noise Gate) ------------------------
+        let mut gate = self
+            .audio_handle
+            .as_ref()
+            .map(|h| h.flags().noise_gate())
+            .unwrap_or_else(|| self.storage.noise_gate());
+
+        ui.horizontal(|ui| {
+            ui.label("Шумоподавление (Noise Gate):");
+            if ui
+                .add(
+                    egui::Slider::new(&mut gate, 0.0..=0.2)
+                        .custom_formatter(|v, _| format!("{:.3}", v))
+                        .show_value(true),
+                )
+                .changed()
+            {
+                if let Some(handle) = &self.audio_handle {
+                    handle.set_noise_gate(gate);
+                }
+                if let Err(e) = self.storage.set_noise_gate(gate) {
+                    warn!("не удалось сохранить noise gate: {e:#}");
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+
+        // ======================= 3. Проверка микрофона ==================
+        ui.heading("Проверка микрофона");
+        ui.add_space(4.0);
+
+        let level = self
+            .audio_handle
+            .as_ref()
+            .map(|h| h.mic_level())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+
+        ui.add(
+            egui::ProgressBar::new(level)
+                .desired_width(380.0)
+                .text(if level < 0.01 {
+                    "тишина".to_string()
+                } else {
+                    format!("{:.0}%", level * 100.0)
+                }),
+        );
+
+        ui.add_space(6.0);
+
+        let is_self_monitor = self
+            .audio_handle
+            .as_ref()
+            .map(|h| h.flags().is_self_monitor())
+            .unwrap_or(false);
+
+        let btn_label = if is_self_monitor {
+            "Остановить тест"
+        } else {
+            "Прослушать себя (Эхо-тест)"
+        };
+
+        ui.horizontal(|ui| {
+            if ui.button(btn_label).clicked() {
+                if let Some(handle) = &self.audio_handle {
+                    handle.set_self_monitor(!is_self_monitor);
+                } else {
+                    self.status =
+                        "аудио-движок не инициализирован — тест недоступен"
+                            .to_string();
+                }
+            }
+        });
+
+        ui.add_space(2.0);
+
+        ui.label(
+            egui::RichText::new(
+                "Во время теста ваши кадры с микрофона воспроизводятся локально. \
+                 Отключается автоматически при закрытии окна настроек.",
+            )
+            .small()
+            .color(egui::Color32::GRAY),
+        );
     }
 }
-
 impl eframe::App for MessengerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // 1. Вычитываем все накопленные сетевые события.
         self.drain_network_events();
 
-        // 2. Автоматическое копирование short_code (после handle_create).
+        // 2. Первичная установка темы (один раз на первом кадре).
+        if !self.theme_applied {
+            if self.dark_theme {
+                ui.ctx().set_visuals(egui::Visuals::dark());
+            } else {
+                ui.ctx().set_visuals(egui::Visuals::light());
+            }
+            self.theme_applied = true;
+        }
+
+        // 3. Автоматическое копирование short_code (после handle_create).
         if self.copy_short_code_on_next_frame {
             if let Some(code) = self.local_short_code.clone() {
                 ui.ctx().copy_text(code);
@@ -1627,12 +1935,15 @@ impl eframe::App for MessengerApp {
             self.copy_short_code_on_next_frame = false;
         }
 
-        // 3. Панели в правильном порядке.
+        // 4. Панели в правильном порядке.
         self.draw_top_panel(ui);
         self.draw_servers_panel(ui);
         self.draw_central_panel(ui);
 
-        // 4. Периодическая перерисовка.
+        // 5. Модальное окно настроек (поверх всего).
+        self.draw_settings_window(ui.ctx());
+
+        // 6. Периодическая перерисовка.
         ui.ctx()
             .request_repaint_after(Duration::from_millis(100));
     }
