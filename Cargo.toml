@@ -1,0 +1,33 @@
+[package]
+name = "p2p_chat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+
+[dependencies]
+# UI
+eframe = "0.38.1"
+
+# Асинхронность
+tokio = { version = "1.55.0", features = ["full"] }
+
+# P2P-сеть
+iroh = "1.7.0"
+iroh-gossip = "0.102.0"
+iroh-mdns-address-lookup = "0.6.1"
+
+# Хэширование для TopicId
+blake3 = "1.8.8"
+
+# Медиа: аудио (голос + звук стрима)
+cpal = "0.15"
+rodio = "0.20"
+
+# Вспомогательные крейты
+anyhow = "1.0"
+futures-lite = "2"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
