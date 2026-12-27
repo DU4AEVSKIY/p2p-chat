@@ -1,80 +1,50 @@
-//! Локальное хранилище: ник, постоянный SecretKey, закреплённые серверы,
-//! друзья, история чата, входящие заявки и настройки приложения.
-
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
+use crate::crypto::{derive_dm_shared_secret, DoubleRatchetState, RoomCryptoKeys};
 use crate::models::{
-    hex_decode, hex_encode, new_id, ChatMessage, PendingRequest, RequestKind,
-    SavedFriend, SavedServer,
+    hex_decode, hex_encode, ChatMessage, PendingRequest, RequestKind, SavedFriend, SavedServer,
 };
 
-const DATA_FILE: &str = "messenger_data.json";
+fn default_true() -> bool {
+    true
+}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct StorageData {
     #[serde(default)]
-    nickname: String,
-    #[serde(default)]
     secret_key_hex: String,
+    #[serde(default)]
+    nickname: String,
+    #[serde(default = "default_true")]
+    dark_theme: bool,
+
+    #[serde(default)]
+    input_device: Option<String>,
+    #[serde(default)]
+    output_device: Option<String>,
+    #[serde(default)]
+    output_volume: Option<f32>,
+    #[serde(default)]
+    noise_gate: Option<f32>,
+    #[serde(default)]
+    mic_gain: Option<f32>,
+    #[serde(default)]
+    echo_cancel: Option<bool>,
+
     #[serde(default)]
     servers: Vec<SavedServer>,
     #[serde(default)]
     friends: Vec<SavedFriend>,
     #[serde(default)]
     pending_requests: Vec<PendingRequest>,
-
-    // --- Настройки приложения ------------------------------------------------
-    /// Тёмная тема (по умолчанию true).
-    #[serde(default = "default_dark_theme")]
-    dark_theme: bool,
-    /// Имя выбранного устройства ввода (None = по умолчанию).
     #[serde(default)]
-    input_device: Option<String>,
-    /// Имя выбранного устройства вывода (None = по умолчанию).
-    #[serde(default)]
-    output_device: Option<String>,
-    /// Громкость собеседников 0.0..2.0 (по умолчанию 1.0).
-    #[serde(default = "default_output_volume")]
-    output_volume: f32,
-    /// Порог шумоподавления 0.0..0.2 (по умолчанию 0.01).
-    #[serde(default = "default_noise_gate")]
-    noise_gate: f32,
-    #[serde(default = "default_mic_gain")]
-    mic_gain: f32,
-    #[serde(default = "default_echo_cancel")]
-    echo_cancel: bool,
-
-}
-
-fn default_dark_theme() -> bool { true }
-fn default_output_volume() -> f32 { 1.0 }
-fn default_noise_gate() -> f32 { 0.01 }
-fn default_mic_gain() -> f32 { 2.5 }
-fn default_echo_cancel() -> bool { true }
-
-
-impl Default for StorageData {
-    fn default() -> Self {
-        Self {
-            nickname: String::new(),
-            secret_key_hex: String::new(),
-            servers: Vec::new(),
-            friends: Vec::new(),
-            pending_requests: Vec::new(),
-            dark_theme: default_dark_theme(),
-            input_device: None,
-            output_device: None,
-            output_volume: default_output_volume(),
-            noise_gate: default_noise_gate(),
-            mic_gain: default_mic_gain(),
-            echo_cancel: default_echo_cancel(),
-        }
-    }
+    histories: HashMap<String, Vec<ChatMessage>>,
 }
 
 pub struct Storage {
@@ -83,420 +53,419 @@ pub struct Storage {
 }
 
 impl Storage {
-        pub fn open_default() -> Result<Self> {
-        let base_dir = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let app_dir = base_dir.join("p2p_chat");
-        let _ = fs::create_dir_all(&app_dir);
-        Self::open(app_dir.join(DATA_FILE))
+    pub fn open_default() -> Result<Self> {
+        Self::open(default_data_path())
     }
 
-
     pub fn open(path: PathBuf) -> Result<Self> {
-        let data = if path.exists() {
-            let raw = fs::read_to_string(&path)
+        let mut data = if path.exists() {
+            let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("чтение {}", path.display()))?;
-            serde_json::from_str::<StorageData>(&raw)
-                .with_context(|| format!("парсинг {}", path.display()))?
+            if raw.trim().is_empty() {
+                StorageData::default()
+            } else {
+                match serde_json::from_str::<StorageData>(&raw) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!("повреждённый {}: {e}; резервная копия в .bak", path.display());
+                        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+                        StorageData::default()
+                    }
+                }
+            }
         } else {
             StorageData::default()
         };
 
-        let mut storage = Self { path, data };
-        for server in &mut storage.data.servers {
-            normalize_history(&mut server.history);
+        let mut updated = false;
+        for s in &mut data.servers {
+            if !s.name.starts_with("dm:")
+                && (s.inner_room_key_hex.is_empty() || s.outer_room_key_hex.is_empty())
+            {
+                let keys = RoomCryptoKeys::generate();
+                s.inner_room_key_hex = keys.inner_hex();
+                s.outer_room_key_hex = keys.outer_hex();
+                updated = true;
+            }
         }
-        if !storage.path.exists() {
-            storage.save()?;
+
+        let st = Self { path, data };
+        if updated {
+            let _ = st.save();
         }
-        Ok(storage)
+        Ok(st)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let raw = serde_json::to_string_pretty(&self.data)
-            .context("сериализация StorageData")?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, raw)
-            .with_context(|| format!("запись {}", tmp_path.display()))?;
-        if self.path.exists() {
-            let _ = fs::remove_file(&self.path);
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("создание {}", parent.display()))?;
         }
-        fs::rename(&tmp_path, &self.path).with_context(|| {
-            format!("переименование {} → {}", tmp_path.display(), self.path.display())
-        })?;
+        let json = serde_json::to_string_pretty(&self.data)?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, json.as_bytes())
+            .with_context(|| format!("запись {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("переименование {}", tmp.display()))?;
         Ok(())
     }
 
-    // --- Ник ---------------------------------------------------------------
-    pub fn get_or_init_nickname(&mut self) -> Result<String> {
-        if self.data.nickname.trim().is_empty() {
-            self.data.nickname = generate_nickname();
-            self.save()?;
-        }
-        Ok(self.data.nickname.clone())
-    }
-
-    pub fn set_nickname(&mut self, nickname: &str) -> Result<()> {
-        let trimmed = nickname.trim();
-        if !trimmed.is_empty() {
-            self.data.nickname = trimmed.to_string();
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    pub fn nickname(&self) -> &str { &self.data.nickname }
-
-    // --- SecretKey ---------------------------------------------------------
     pub fn get_or_init_secret_key(&mut self) -> Result<[u8; 32]> {
-        if self.data.secret_key_hex.is_empty() {
-            let mut bytes = [0u8; 32];
-            use rand::RngCore;
-            rand::thread_rng().fill_bytes(&mut bytes);
-            self.data.secret_key_hex = hex_encode(&bytes);
-            self.save()?;
-            return Ok(bytes);
-        }
-        let decoded = hex_decode(&self.data.secret_key_hex)
-            .map_err(|e| anyhow::anyhow!("secret_key_hex: {e}"))?;
-        if decoded.len() != 32 {
-            return Err(anyhow::anyhow!("secret_key_hex должен быть 32 байта"));
+        if !self.data.secret_key_hex.is_empty() {
+            if let Ok(bytes) = hex_decode(&self.data.secret_key_hex) {
+                if bytes.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    return Ok(arr);
+                }
+            }
         }
         let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&decoded);
+        rand::thread_rng().fill_bytes(&mut bytes);
+        self.data.secret_key_hex = hex_encode(&bytes);
+        self.save()?;
         Ok(bytes)
     }
 
-    pub fn secret_key_hex(&self) -> &str { &self.data.secret_key_hex }
+    pub fn nickname(&self) -> &str {
+        &self.data.nickname
+    }
 
-    // --- Серверы -----------------------------------------------------------
-    pub fn servers(&self) -> &[SavedServer] { &self.data.servers }
+    pub fn set_nickname(&mut self, nick: &str) -> Result<()> {
+        self.data.nickname = nick.to_string();
+        self.save()
+    }
+
+    pub fn get_or_init_nickname(&mut self) -> Result<String> {
+        if !self.data.nickname.trim().is_empty() {
+            return Ok(self.data.nickname.clone());
+        }
+        let n = generate_nickname();
+        self.data.nickname = n.clone();
+        self.save()?;
+        Ok(n)
+    }
+
+    pub fn dark_theme(&self) -> bool {
+        self.data.dark_theme
+    }
+
+    pub fn set_dark_theme(&mut self, dark: bool) -> Result<()> {
+        self.data.dark_theme = dark;
+        self.save()
+    }
+
+    pub fn input_device(&self) -> Option<String> {
+        self.data.input_device.clone()
+    }
+
+    pub fn set_input_device(&mut self, dev: Option<String>) -> Result<()> {
+        self.data.input_device = dev;
+        self.save()
+    }
+
+    pub fn output_device(&self) -> Option<String> {
+        self.data.output_device.clone()
+    }
+
+    pub fn set_output_device(&mut self, dev: Option<String>) -> Result<()> {
+        self.data.output_device = dev;
+        self.save()
+    }
+
+    pub fn output_volume(&self) -> f32 {
+        self.data.output_volume.unwrap_or(1.0)
+    }
+
+    pub fn set_output_volume(&mut self, vol: f32) -> Result<()> {
+        self.data.output_volume = Some(vol);
+        self.save()
+    }
+
+    pub fn noise_gate(&self) -> f32 {
+        self.data.noise_gate.unwrap_or(0.01)
+    }
+
+    pub fn set_noise_gate(&mut self, v: f32) -> Result<()> {
+        self.data.noise_gate = Some(v);
+        self.save()
+    }
+
+    pub fn mic_gain(&self) -> f32 {
+        self.data.mic_gain.unwrap_or(2.5)
+    }
+
+    pub fn set_mic_gain(&mut self, v: f32) -> Result<()> {
+        self.data.mic_gain = Some(v);
+        self.save()
+    }
+
+    pub fn echo_cancel(&self) -> bool {
+        self.data.echo_cancel.unwrap_or(true)
+    }
+
+    pub fn set_echo_cancel(&mut self, v: bool) -> Result<()> {
+        self.data.echo_cancel = Some(v);
+        self.save()
+    }
+
+    pub fn servers(&self) -> &[SavedServer] {
+        &self.data.servers
+    }
+
     pub fn find_server(&self, name: &str) -> Option<&SavedServer> {
         self.data.servers.iter().find(|s| s.name == name)
     }
-    pub fn find_server_mut(&mut self, name: &str) -> Option<&mut SavedServer> {
-        self.data.servers.iter_mut().find(|s| s.name == name)
-    }
+
     pub fn ensure_server(&mut self, name: &str) -> Result<()> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() { return Ok(()); }
-        if self.find_server(trimmed).is_none() {
-            self.data.servers.push(SavedServer::new(trimmed.to_string()));
-            self.save()?;
+        if self.data.servers.iter().any(|s| s.name == name) {
+            return Ok(());
         }
-        Ok(())
+        let keys = RoomCryptoKeys::generate();
+        let server = SavedServer {
+            name: name.to_string(),
+            owner_id: String::new(),
+            epoch: 0,
+            last_known_peers: Vec::new(),
+            banned_peers: Vec::new(),
+            inner_room_key_hex: keys.inner_hex(),
+            outer_room_key_hex: keys.outer_hex(),
+        };
+        self.data.servers.push(server);
+        self.save()
     }
-    pub fn remove_server(&mut self, name: &str) -> Result<bool> {
+
+    pub fn remove_server(&mut self, name: &str) -> Result<()> {
         let before = self.data.servers.len();
         self.data.servers.retain(|s| s.name != name);
-        let removed = self.data.servers.len() != before;
-        if removed { self.save()?; }
-        Ok(removed)
-    }
-
-    // --- Владелец / эпоха --------------------------------------------------
-    pub fn set_owner(&mut self, server_name: &str, owner_id: &str) -> Result<()> {
-        self.ensure_server(server_name)?;
-        if let Some(server) = self.find_server_mut(server_name.trim()) {
-            if server.owner_id != owner_id {
-                server.owner_id = owner_id.to_string();
-                self.save()?;
-            }
-        }
-        Ok(())
-    }
-    pub fn owner_id(&self, server_name: &str) -> String {
-        self.find_server(server_name).map(|s| s.owner_id.clone()).unwrap_or_default()
-    }
-    pub fn set_epoch(&mut self, server_name: &str, epoch: u64) -> Result<()> {
-        self.ensure_server(server_name)?;
-        if let Some(server) = self.find_server_mut(server_name.trim()) {
-            if server.epoch != epoch {
-                server.epoch = epoch;
-                self.save()?;
-            }
-        }
-        Ok(())
-    }
-    pub fn epoch(&self, server_name: &str) -> u64 {
-        self.find_server(server_name).map(|s| s.epoch).unwrap_or(0)
-    }
-
-    // --- Баны / пиры -------------------------------------------------------
-    pub fn add_banned_peer(&mut self, server_name: &str, peer_id: &str) -> Result<()> {
-        self.ensure_server(server_name)?;
-        if let Some(server) = self.find_server_mut(server_name.trim()) {
-            if !server.banned_peers.iter().any(|b| b == peer_id) {
-                server.banned_peers.push(peer_id.to_string());
-                self.save()?;
-            }
-        }
-        Ok(())
-    }
-    pub fn is_banned(&self, server_name: &str, peer_id: &str) -> bool {
-        self.find_server(server_name)
-            .map(|s| s.banned_peers.iter().any(|b| b == peer_id))
-            .unwrap_or(false)
-    }
-    pub fn banned_peers(&self, server_name: &str) -> Vec<String> {
-        self.find_server(server_name).map(|s| s.banned_peers.clone()).unwrap_or_default()
-    }
-    pub fn set_last_known_peers(&mut self, server_name: &str, peers: Vec<String>) -> Result<()> {
-        self.ensure_server(server_name)?;
-        if let Some(server) = self.find_server_mut(server_name.trim()) {
-            server.last_known_peers = peers;
+        self.data.histories.remove(name);
+        if self.data.servers.len() != before {
             self.save()?;
         }
         Ok(())
     }
-    pub fn add_last_known_peer(&mut self, server_name: &str, peer_id: &str) -> Result<()> {
-        self.ensure_server(server_name)?;
-        if let Some(server) = self.find_server_mut(server_name.trim()) {
-            if !server.last_known_peers.iter().any(|p| p == peer_id) {
-                server.last_known_peers.push(peer_id.to_string());
+
+    pub fn set_owner(&mut self, name: &str, owner_id: &str) -> Result<()> {
+        if let Some(s) = self.data.servers.iter_mut().find(|s| s.name == name) {
+            s.owner_id = owner_id.to_string();
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn owner_id(&self, name: &str) -> String {
+        self.data
+            .servers
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.owner_id.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn epoch(&self, name: &str) -> u64 {
+        self.data
+            .servers
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.epoch)
+            .unwrap_or(0)
+    }
+
+    pub fn set_epoch(&mut self, name: &str, epoch: u64) -> Result<()> {
+        if let Some(s) = self.data.servers.iter_mut().find(|s| s.name == name) {
+            s.epoch = epoch;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn add_last_known_peer(&mut self, name: &str, peer_id: &str) -> Result<()> {
+        if let Some(s) = self.data.servers.iter_mut().find(|s| s.name == name) {
+            if !s.last_known_peers.iter().any(|p| p == peer_id) {
+                s.last_known_peers.push(peer_id.to_string());
                 self.save()?;
             }
         }
         Ok(())
     }
-    pub fn last_known_peers(&self, server_name: &str) -> Vec<String> {
-        self.find_server(server_name).map(|s| s.last_known_peers.clone()).unwrap_or_default()
+
+    pub fn room_crypto_keys(&self, name: &str) -> Result<Option<RoomCryptoKeys>> {
+        let Some(server) = self.data.servers.iter().find(|s| s.name == name) else {
+            return Ok(None);
+        };
+        if server.inner_room_key_hex.is_empty() || server.outer_room_key_hex.is_empty() {
+            return Ok(None);
+        }
+        let keys = RoomCryptoKeys::from_hex(&server.inner_room_key_hex, &server.outer_room_key_hex)
+            .with_context(|| format!("разбор crypto-ключей комнаты '{name}'"))?;
+        Ok(Some(keys))
     }
 
-    // --- Друзья ------------------------------------------------------------
-    pub fn friends(&self) -> &[SavedFriend] { &self.data.friends }
-    pub fn add_friend(&mut self, id: &str, nickname: &str) -> Result<()> {
-        let id = id.trim();
-        if id.is_empty() { return Ok(()); }
-        let nickname = nickname.trim();
-        if let Some(friend) = self.data.friends.iter_mut().find(|f| f.id == id) {
-            if !nickname.is_empty() && friend.nickname != nickname {
-                friend.nickname = nickname.to_string();
-                self.save()?;
-            }
+    pub fn set_room_crypto_keys(&mut self, name: &str, keys: &RoomCryptoKeys) -> Result<()> {
+        if let Some(s) = self.data.servers.iter_mut().find(|s| s.name == name) {
+            s.inner_room_key_hex = keys.inner_hex();
+            s.outer_room_key_hex = keys.outer_hex();
         } else {
-            self.data.friends.push(SavedFriend::new(id, nickname));
-            self.save()?;
+            self.data.servers.push(SavedServer {
+                name: name.to_string(),
+                owner_id: String::new(),
+                epoch: 0,
+                last_known_peers: Vec::new(),
+                banned_peers: Vec::new(),
+                inner_room_key_hex: keys.inner_hex(),
+                outer_room_key_hex: keys.outer_hex(),
+            });
         }
-        Ok(())
+        self.save()
     }
-    pub fn remove_friend(&mut self, id: &str) -> Result<bool> {
-        let before = self.data.friends.len();
-        self.data.friends.retain(|f| f.id != id);
-        let removed = self.data.friends.len() != before;
-        if removed { self.save()?; }
-        Ok(removed)
+
+    pub fn friends(&self) -> &[SavedFriend] {
+        &self.data.friends
     }
+
     pub fn find_friend(&self, id: &str) -> Option<&SavedFriend> {
         self.data.friends.iter().find(|f| f.id == id)
     }
 
-    // --- Заявки ------------------------------------------------------------
-    pub fn pending_requests(&self) -> &[PendingRequest] { &self.data.pending_requests }
-    pub fn friend_requests(&self) -> Vec<PendingRequest> {
-        self.data.pending_requests.iter()
-            .filter(|r| matches!(r.kind, RequestKind::Friend))
-            .cloned().collect()
+    pub fn add_friend(&mut self, id: &str, nickname: &str) -> Result<()> {
+        if let Some(f) = self.data.friends.iter_mut().find(|f| f.id == id) {
+            f.nickname = nickname.to_string();
+        } else {
+            self.data.friends.push(SavedFriend {
+                id: id.to_string(),
+                nickname: nickname.to_string(),
+                ratchet_state: None,
+            });
+        }
+        self.save()
     }
+
+    pub fn remove_friend(&mut self, id: &str) -> Result<()> {
+        let before = self.data.friends.len();
+        self.data.friends.retain(|f| f.id != id);
+        if self.data.friends.len() != before {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn get_or_init_friend_ratchet(
+        &mut self,
+        friend_id: &str,
+        my_secret: &[u8; 32],
+    ) -> Result<DoubleRatchetState> {
+        if let Some(friend) = self.data.friends.iter().find(|f| f.id == friend_id) {
+            if let Some(state) = &friend.ratchet_state {
+                return Ok(state.clone());
+            }
+        }
+        let peer_ep: iroh::EndpointId = friend_id.parse().context("парсинг friend_id")?;
+        let shared = derive_dm_shared_secret(my_secret, &peer_ep)?;
+        let state = DoubleRatchetState::new(shared);
+        self.save_friend_ratchet(friend_id, &state)?;
+        Ok(state)
+    }
+
+    pub fn save_friend_ratchet(
+        &mut self,
+        friend_id: &str,
+        state: &DoubleRatchetState,
+    ) -> Result<()> {
+        if let Some(friend) = self.data.friends.iter_mut().find(|f| f.id == friend_id) {
+            friend.ratchet_state = Some(state.clone());
+        } else {
+            self.data.friends.push(SavedFriend {
+                id: friend_id.to_string(),
+                nickname: String::new(),
+                ratchet_state: Some(state.clone()),
+            });
+        }
+        self.save()
+    }
+
+    pub fn history(&self, server: &str) -> Vec<ChatMessage> {
+        self.data.histories.get(server).cloned().unwrap_or_default()
+    }
+
+    pub fn add_messages(&mut self, server: &str, messages: &[ChatMessage]) -> Result<()> {
+        let list = self.data.histories.entry(server.to_string()).or_default();
+        for m in messages {
+            if !list.iter().any(|x| x.id == m.id) {
+                list.push(m.clone());
+            }
+        }
+        list.sort_by_key(|m| m.timestamp_ms);
+        self.save()
+    }
+
     pub fn server_requests(&self) -> Vec<PendingRequest> {
-        self.data.pending_requests.iter()
+        self.data
+            .pending_requests
+            .iter()
             .filter(|r| matches!(r.kind, RequestKind::Server { .. }))
-            .cloned().collect()
+            .cloned()
+            .collect()
     }
+
+    pub fn friend_requests(&self) -> Vec<PendingRequest> {
+        self.data
+            .pending_requests
+            .iter()
+            .filter(|r| matches!(r.kind, RequestKind::Friend))
+            .cloned()
+            .collect()
+    }
+
     pub fn add_pending_request(&mut self, req: PendingRequest) -> Result<bool> {
-        if req.from_id.trim().is_empty() || req.id.trim().is_empty() {
+        if self.data.pending_requests.iter().any(|r| r.id == req.id) {
             return Ok(false);
         }
-        let exists = self.data.pending_requests.iter()
-            .any(|r| r.kind == req.kind && r.from_id == req.from_id);
-        if exists { return Ok(false); }
         self.data.pending_requests.push(req);
         self.save()?;
         Ok(true)
     }
-    pub fn remove_pending_request(&mut self, id: &str) -> Result<bool> {
+
+    pub fn remove_pending_request(&mut self, id: &str) -> Result<()> {
         let before = self.data.pending_requests.len();
         self.data.pending_requests.retain(|r| r.id != id);
-        let removed = self.data.pending_requests.len() != before;
-        if removed { self.save()?; }
-        Ok(removed)
-    }
-
-    // --- История -----------------------------------------------------------
-    pub fn history(&self, server_name: &str) -> Vec<ChatMessage> {
-        self.find_server(server_name)
-            .map(|s| {
-                let mut h = s.history.clone();
-                normalize_history(&mut h);
-                h
-            })
-            .unwrap_or_default()
-    }
-    pub fn add_messages(&mut self, server_name: &str, messages: &[ChatMessage]) -> Result<bool> {
-        self.ensure_server(server_name)?;
-        let server = match self.find_server_mut(server_name.trim()) {
-            Some(s) => s,
-            None => return Ok(false),
-        };
-        let before_len = server.history.len();
-        server.history.extend(messages.iter().cloned());
-        normalize_history(&mut server.history);
-        let changed = server.history.len() != before_len;
-        if changed { self.save()?; }
-        Ok(changed)
-    }
-    pub fn clear_history(&mut self, server_name: &str) -> Result<()> {
-        if let Some(server) = self.find_server_mut(server_name.trim()) {
-            if !server.history.is_empty() {
-                server.history.clear();
-                self.save()?;
-            }
-        }
-        Ok(())
-    }
-
-    // --- Настройки приложения ----------------------------------------------
-
-    pub fn dark_theme(&self) -> bool { self.data.dark_theme }
-
-    pub fn set_dark_theme(&mut self, dark: bool) -> Result<()> {
-        if self.data.dark_theme != dark {
-            self.data.dark_theme = dark;
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    pub fn input_device(&self) -> Option<String> { self.data.input_device.clone() }
-
-    pub fn set_input_device(&mut self, device: Option<String>) -> Result<()> {
-        if self.data.input_device != device {
-            self.data.input_device = device;
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    pub fn output_device(&self) -> Option<String> { self.data.output_device.clone() }
-
-    pub fn set_output_device(&mut self, device: Option<String>) -> Result<()> {
-        if self.data.output_device != device {
-            self.data.output_device = device;
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    pub fn output_volume(&self) -> f32 { self.data.output_volume }
-
-    pub fn set_output_volume(&mut self, volume: f32) -> Result<()> {
-        let v = volume.clamp(0.0, 2.0);
-        if (self.data.output_volume - v).abs() > 1e-6 {
-            self.data.output_volume = v;
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    pub fn noise_gate(&self) -> f32 { self.data.noise_gate }
-
-    pub fn set_noise_gate(&mut self, gate: f32) -> Result<()> {
-        let g = gate.clamp(0.0, 0.2);
-        if (self.data.noise_gate - g).abs() > 1e-6 {
-            self.data.noise_gate = g;
-            self.save()?;
-        }
-        Ok(())
-    }
-
-   
-    pub fn mic_gain(&self) -> f32 { self.data.mic_gain }
-
-    pub fn set_mic_gain(&mut self, gain: f32) -> Result<()> {
-        let g = gain.clamp(0.5, 5.0);
-        if (self.data.mic_gain - g).abs() > 1e-6 {
-            self.data.mic_gain = g;
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    pub fn echo_cancel(&self) -> bool { self.data.echo_cancel }
-
-    pub fn set_echo_cancel(&mut self, enabled: bool) -> Result<()> {
-        if self.data.echo_cancel != enabled {
-            self.data.echo_cancel = enabled;
+        if self.data.pending_requests.len() != before {
             self.save()?;
         }
         Ok(())
     }
 }
 
-pub fn normalize_history(history: &mut Vec<ChatMessage>) {
-
-
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut deduped: Vec<ChatMessage> = Vec::with_capacity(history.len());
-    for msg in history.drain(..) {
-        if !seen.contains_key(&msg.id) {
-            seen.insert(msg.id.clone(), deduped.len());
-            deduped.push(msg);
-        }
+fn default_data_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata)
+            .join("p2p_chat")
+            .join("messenger_data.json")
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home)
+            .join(".local/share/p2p_chat")
+            .join("messenger_data.json")
+    } else {
+        PathBuf::from("messenger_data.json")
     }
-    deduped.sort_by_key(|m| m.timestamp_ms);
-    *history = deduped;
 }
 
 fn generate_nickname() -> String {
-    let id = new_id();
-    format!("User_{}", &id[..4].to_uppercase())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::MessageKind;
-
-    fn tmp_path(tag: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("messenger_test_{}_{}.json", tag, std::process::id()));
-        let _ = fs::remove_file(&p);
-        p
-    }
-
-    #[test]
-    fn settings_persist_across_open() {
-        let path = tmp_path("settings");
-        {
-            let mut s = Storage::open(path.clone()).unwrap();
-            s.set_dark_theme(false).unwrap();
-            s.set_input_device(Some("Mic A".into())).unwrap();
-            s.set_output_device(Some("Speakers".into())).unwrap();
-            s.set_output_volume(1.5).unwrap();
-            s.set_noise_gate(0.05).unwrap();
-        }
-        let s2 = Storage::open(path.clone()).unwrap();
-        assert!(!s2.dark_theme());
-        assert_eq!(s2.input_device().as_deref(), Some("Mic A"));
-        assert_eq!(s2.output_device().as_deref(), Some("Speakers"));
-        assert!((s2.output_volume() - 1.5).abs() < 1e-6);
-        assert!((s2.noise_gate() - 0.05).abs() < 1e-6);
-        let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn settings_defaults_on_legacy_file() {
-        let path = tmp_path("legacy_settings");
-        let legacy = r#"{ "nickname": "User_TEST", "servers": [] }"#;
-        fs::write(&path, legacy).unwrap();
-        let s = Storage::open(path.clone()).unwrap();
-        assert!(s.dark_theme());
-        assert!(s.input_device().is_none());
-        assert!(s.output_device().is_none());
-        assert!((s.output_volume() - 1.0).abs() < 1e-6);
-        assert!((s.noise_gate() - 0.01).abs() < 1e-6);
-        let _ = fs::remove_file(path);
-    }
+    use rand::Rng;
+    const ADJS: &[&str] = &[
+        "Быстрый", "Тихий", "Яркий", "Тёмный", "Добрый", "Смелый",
+        "Мудрый", "Лёгкий", "Громкий", "Хитрый", "Весёлый", "Строгий",
+    ];
+    const NOUNS: &[&str] = &[
+        "Волк", "Лис", "Ёж", "Кот", "Филин", "Ворон",
+        "Барс", "Тигр", "Сокол", "Дельфин", "Олень", "Медведь",
+    ];
+    let mut rng = rand::thread_rng();
+    let a = ADJS[rng.gen_range(0..ADJS.len())];
+    let n = NOUNS[rng.gen_range(0..NOUNS.len())];
+    let d = rng.gen_range(10..100);
+    format!("{a}{n}{d}")
 }

@@ -1,13 +1,3 @@
-//! UI-слой на eframe/egui 0.38.1 — минималистичная мульти-комнатная версия
-//! с голосовым чатом.
-//!
-//! Компоновка:
-//! - Верхняя панель: только Ник (с ✓) и строка статуса.
-//! - Левая панель: «Серверы» и «Друзья» с кнопками [+] для раскрытия
-//!   мини-форм и компактными блоками входящих заявок внизу.
-//! - Центральная панель: чат + кнопки голоса (Join/Leave Voice, Mute,
-//!   Deafen) + индикатор 🔊 у участников в голосе.
-
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -18,36 +8,35 @@ use tracing::warn;
 
 use crate::audio::{list_input_devices, AudioHandle};
 use crate::channels::{NetworkEvent, NetworkEventRx, UiCommand, UiCommandTx};
+use crate::crypto::{
+    derive_dm_shared_secret, double_decrypt, safety_number, RoomCryptoKeys,
+};
 use crate::models::{
     ChatMessage, InviteLink, MessageKind, PeerInfo, PendingRequest, RequestKind,
     SavedFriend, SavedServer,
 };
 use crate::storage::Storage;
 
+const B3_DM_INNER: &str = "p2p-chat/dm/inner";
+const B3_DM_OUTER: &str = "p2p-chat/dm/outer";
+
 pub struct MessengerApp {
-    // --- Каналы -------------------------------------------------------------
     ui_tx: UiCommandTx,
     net_rx: NetworkEventRx,
-
-    // --- Хранилище ----------------------------------------------------------
     storage: Storage,
-
-    // --- Аудио --------------------------------------------------------------
+    secret_key: [u8; 32],
     audio_handle: Option<AudioHandle>,
 
-    // --- Поля ввода ---------------------------------------------------------
     nickname: String,
     server_name_input: String,
     server_link_input: String,
     friend_link_input: String,
     input_text: String,
 
-    // --- Раскрываемые мини-формы [+] ---------------------------------------
     show_server_add_form: bool,
     server_add_tab_create: bool,
     show_friend_add_form: bool,
 
-    // --- Состояние ----------------------------------------------------------
     local_short_code: Option<String>,
     selected_server: Option<String>,
 
@@ -56,10 +45,7 @@ pub struct MessengerApp {
     active_servers: HashSet<String>,
     requested_servers: HashSet<String>,
 
-    // --- Голос --------------------------------------------------------------
-    /// Комната, в голосовом чате которой мы сейчас (Some), либо None.
     voice_room: Option<String>,
-    /// Кто из участников сейчас в голосе (по комнатам).
     voice_peers: HashMap<String, HashSet<String>>,
 
     auto_connect_done: bool,
@@ -67,14 +53,11 @@ pub struct MessengerApp {
 
     copy_short_code_on_next_frame: bool,
     scroll_to_bottom: bool,
-        // --- Настройки (модальное окно ⚙) ---------------------------------------
+
     show_settings: bool,
     dark_theme: bool,
-    /// Тема уже применена к `egui::Context` (делается один раз на первом кадре).
     theme_applied: bool,
-    /// Кэш списка доступных устройств ввода (заполняется при открытии окна).
     available_inputs: Vec<String>,
-    /// Выбранное устройство ввода (None = по умолчанию).
     selected_input: Option<String>,
 }
 
@@ -83,20 +66,21 @@ impl MessengerApp {
         ui_tx: UiCommandTx,
         net_rx: NetworkEventRx,
         audio_handle: Option<AudioHandle>,
+        secret_key: [u8; 32],
     ) -> anyhow::Result<Self> {
         let mut storage =
             Storage::open_default().context("открытие messenger_data.json")?;
         let nickname = storage
             .get_or_init_nickname()
             .context("инициализация ника")?;
-            let dark_theme = storage.dark_theme();
-            let selected_input = storage.input_device();
-
+        let dark_theme = storage.dark_theme();
+        let selected_input = storage.input_device();
 
         Ok(Self {
             ui_tx,
             net_rx,
             storage,
+            secret_key,
             audio_handle,
             nickname,
             server_name_input: String::new(),
@@ -123,7 +107,6 @@ impl MessengerApp {
             theme_applied: false,
             available_inputs: Vec::new(),
             selected_input,
-
         })
     }
 
@@ -177,7 +160,6 @@ impl MessengerApp {
                 self.peers.remove(&server_name);
                 self.voice_peers.remove(&server_name);
 
-                // Если мы были в голосе этой комнаты — выходим.
                 if self.voice_room.as_deref() == Some(server_name.as_str()) {
                     self.voice_room = None;
                     if let Some(handle) = &self.audio_handle {
@@ -222,18 +204,43 @@ impl MessengerApp {
                 if let Err(e) = self.storage.set_epoch(&server_name, epoch) {
                     warn!("не удалось обновить epoch '{}': {e:#}", server_name);
                 } else {
-                    self.status =
-                        format!("эпоха '{}' обновлена до {}", server_name, epoch);
+                    self.status = format!("эпоха '{}' обновлена до {}", server_name, epoch);
                 }
+            }
+            NetworkEvent::RoomKeysRotated {
+                server_name,
+                epoch,
+                inner_room_key_hex,
+                outer_room_key_hex,
+            } => {
+                match RoomCryptoKeys::from_hex(&inner_room_key_hex, &outer_room_key_hex) {
+                    Ok(keys) => {
+                        if let Err(e) = self.storage.set_room_crypto_keys(&server_name, &keys) {
+                            warn!(
+                                "не удалось сохранить новые ключи '{}': {e:#}",
+                                server_name
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "не удалось разобрать новые ключи '{}': {e:#}",
+                            server_name
+                        );
+                    }
+                }
+                let _ = self.storage.set_epoch(&server_name, epoch);
+                self.status = format!(
+                    "ключи комнаты '{}' ротированы (epoch={})",
+                    server_name, epoch
+                );
             }
             NetworkEvent::PeerJoined { server_name, peer } => {
                 let list = self.peers.entry(server_name.clone()).or_default();
                 if !list.iter().any(|p| p.id == peer.id) {
                     list.push(peer.clone());
                 }
-                if let Err(e) =
-                    self.storage.add_last_known_peer(&server_name, &peer.id)
-                {
+                if let Err(e) = self.storage.add_last_known_peer(&server_name, &peer.id) {
                     warn!("не удалось сохранить пира '{}': {e:#}", peer.id);
                 }
             }
@@ -262,6 +269,7 @@ impl MessengerApp {
                     let _ = self.storage.add_friend(&peer.id, &peer.name);
                 }
             }
+
             NetworkEvent::MessageReceived {
                 server_name,
                 message,
@@ -270,15 +278,11 @@ impl MessengerApp {
                 if !list.iter().any(|m| m.id == message.id) {
                     list.push(message.clone());
                     list.sort_by_key(|m| m.timestamp_ms);
-                    if self.selected_server.as_deref()
-                        == Some(server_name.as_str())
-                    {
+                    if self.selected_server.as_deref() == Some(server_name.as_str()) {
                         self.scroll_to_bottom = true;
                     }
                 }
-                if let Err(e) =
-                    self.storage.add_messages(&server_name, &[message])
-                {
+                if let Err(e) = self.storage.add_messages(&server_name, &[message]) {
                     warn!("не удалось сохранить сообщение: {e:#}");
                 }
             }
@@ -298,16 +302,10 @@ impl MessengerApp {
             NetworkEvent::JoinRequestReceived(req) => {
                 match self.storage.add_pending_request(req.clone()) {
                     Ok(true) => {
-                        self.status = format!(
-                            "новая заявка от {}",
-                            req.from_nick
-                        );
+                        self.status = format!("новая заявка от {}", req.from_nick);
                     }
                     Ok(false) => {
-                        self.status = format!(
-                            "заявка от {} (уже в списке)",
-                            req.from_nick
-                        );
+                        self.status = format!("заявка от {} (уже в списке)", req.from_nick);
                     }
                     Err(e) => {
                         warn!("не удалось сохранить заявку: {e:#}");
@@ -319,23 +317,37 @@ impl MessengerApp {
                 from_id,
                 from_nick,
                 epoch,
+                encrypted_room_keys,
             } => match kind {
                 RequestKind::Friend => {
                     let _ = self.storage.add_friend(&from_id, &from_nick);
                     if let Some(my_id) = self.local_short_code.clone() {
                         let dm_name = dm_room_name(&my_id, &from_id);
                         let _ = self.storage.ensure_server(&dm_name);
-                        let _ =
-                            self.storage.add_last_known_peer(&dm_name, &from_id);
+                        let _ = self.storage.add_last_known_peer(&dm_name, &from_id);
                         self.connect_to_server_internal(&dm_name);
                         self.selected_server = Some(dm_name);
                     }
-                    self.status = format!(
-                        "{} принял заявку в друзья",
-                        from_nick
-                    );
+                    self.status = format!("{} принял заявку в друзья", from_nick);
                 }
                 RequestKind::Server { server_name } => {
+                    if let Some(encrypted) = encrypted_room_keys {
+                        if let Err(e) = self.decrypt_and_store_room_keys(
+                            &server_name,
+                            &from_id,
+                            &encrypted,
+                        ) {
+                            warn!(
+                                "не удалось расшифровать ключи комнаты '{}': {e:#}",
+                                server_name
+                            );
+                            self.status = format!(
+                                "ошибка расшифровки ключей '{}': {e:#}",
+                                server_name
+                            );
+                        }
+                    }
+
                     let _ = self.storage.ensure_server(&server_name);
                     let _ = self.storage.set_owner(&server_name, &from_id);
                     let _ = self.storage.set_epoch(&server_name, epoch);
@@ -344,10 +356,7 @@ impl MessengerApp {
                         .add_last_known_peer(&server_name, &from_id);
                     self.connect_to_server_internal(&server_name);
                     self.selected_server = Some(server_name.clone());
-                    self.status = format!(
-                        "доступ к серверу '{}' получен",
-                        server_name
-                    );
+                    self.status = format!("доступ к серверу '{}' получен", server_name);
                 }
             },
             NetworkEvent::JoinRequestRejected { kind, from_id } => {
@@ -376,6 +385,40 @@ impl MessengerApp {
                 }
             }
         }
+    }
+
+    fn decrypt_and_store_room_keys(
+        &mut self,
+        server_name: &str,
+        from_id: &str,
+        encrypted: &[u8],
+    ) -> anyhow::Result<()> {
+        let peer: iroh::EndpointId = from_id
+            .parse()
+            .with_context(|| format!("парсинг from_id '{from_id}'"))?;
+        let shared = derive_dm_shared_secret(&self.secret_key, &peer)
+            .with_context(|| format!("derive_dm_shared_secret для '{from_id}'"))?;
+        let dm_inner: [u8; 32] = blake3::derive_key(B3_DM_INNER, &shared);
+        let dm_outer: [u8; 32] = blake3::derive_key(B3_DM_OUTER, &shared);
+
+        let plain = double_decrypt(encrypted, &dm_inner, &dm_outer)
+            .with_context(|| format!("double_decrypt ключей '{server_name}'"))?;
+
+        if plain.len() != 64 {
+            anyhow::bail!(
+                "неожиданная длина расшифрованных ключей: {} (ожидалось 64)",
+                plain.len()
+            );
+        }
+        let mut inner = [0u8; 32];
+        let mut outer = [0u8; 32];
+        inner.copy_from_slice(&plain[0..32]);
+        outer.copy_from_slice(&plain[32..64]);
+
+        let keys = RoomCryptoKeys::from_bytes(inner, outer);
+        self.storage.set_room_crypto_keys(server_name, &keys)?;
+
+        Ok(())
     }
 
     fn send_command(&self, cmd: UiCommand) {
@@ -463,6 +506,8 @@ impl MessengerApp {
         self.peers.entry(name.to_string()).or_default();
         self.requested_servers.insert(name.to_string());
 
+        let room_keys = self.storage.room_crypto_keys(name).ok().flatten();
+
         if server.last_known_peers.is_empty() {
             self.send_command(UiCommand::CreateRoom {
                 server_name: name.to_string(),
@@ -471,6 +516,7 @@ impl MessengerApp {
                 epoch: server.epoch,
                 banned_peers: server.banned_peers,
                 history,
+                room_keys,
             });
         } else {
             self.send_command(UiCommand::JoinRoom {
@@ -481,6 +527,7 @@ impl MessengerApp {
                 epoch: server.epoch,
                 banned_peers: server.banned_peers,
                 history,
+                room_keys,
             });
         }
     }
@@ -494,8 +541,7 @@ impl MessengerApp {
 
         let Some(code) = self.local_short_code.clone() else {
             self.status =
-                "сеть ещё инициализируется — подождите пару секунд..."
-                    .to_string();
+                "сеть ещё инициализируется — подождите пару секунд...".to_string();
             return;
         };
 
@@ -539,6 +585,8 @@ impl MessengerApp {
         self.status = format!("создание комнаты '{}'...", name);
         self.copy_short_code_on_next_frame = true;
 
+        let room_keys = self.storage.room_crypto_keys(&name).ok().flatten();
+
         if server.last_known_peers.is_empty() {
             self.send_command(UiCommand::CreateRoom {
                 server_name: name,
@@ -547,6 +595,7 @@ impl MessengerApp {
                 epoch: server.epoch,
                 banned_peers: server.banned_peers,
                 history,
+                room_keys,
             });
         } else {
             self.send_command(UiCommand::JoinRoom {
@@ -557,6 +606,7 @@ impl MessengerApp {
                 epoch: server.epoch,
                 banned_peers: server.banned_peers,
                 history,
+                room_keys,
             });
         }
     }
@@ -574,10 +624,8 @@ impl MessengerApp {
 
         match InviteLink::parse(&input) {
             Ok(InviteLink::Server { name, owner_id }) => {
-                if owner_id == self.local_short_code.clone().unwrap_or_default()
-                {
-                    self.status =
-                        "это ссылка на ваш собственный сервер".to_string();
+                if owner_id == self.local_short_code.clone().unwrap_or_default() {
+                    self.status = "это ссылка на ваш собственный сервер".to_string();
                     return;
                 }
 
@@ -597,8 +645,7 @@ impl MessengerApp {
                 self.server_link_input.clear();
             }
             Ok(InviteLink::Friend { .. }) => {
-                self.status =
-                    "это ссылка в друзья, а не на сервер".to_string();
+                self.status = "это ссылка в друзья, а не на сервер".to_string();
             }
             Err(e) => {
                 self.status = format!("неверная ссылка: {e}");
@@ -619,8 +666,7 @@ impl MessengerApp {
 
         let Some(my_id) = self.local_short_code.clone() else {
             self.status =
-                "сеть ещё инициализируется — подождите пару секунд..."
-                    .to_string();
+                "сеть ещё инициализируется — подождите пару секунд...".to_string();
             return;
         };
 
@@ -644,8 +690,7 @@ impl MessengerApp {
                 self.friend_link_input.clear();
             }
             Ok(InviteLink::Server { .. }) => {
-                self.status =
-                    "это ссылка на сервер, а не в друзья".to_string();
+                self.status = "это ссылка на сервер, а не в друзья".to_string();
             }
             Err(e) => {
                 self.status = format!("неверная ссылка: {e}");
@@ -697,12 +742,17 @@ impl MessengerApp {
             }
         } else {
             epoch_for_reply = match &kind {
-                RequestKind::Server { server_name } => {
-                    self.storage.epoch(server_name)
-                }
+                RequestKind::Server { server_name } => self.storage.epoch(server_name),
                 RequestKind::Friend => 0,
             };
         }
+
+        let room_keys = match (&kind, accept) {
+            (RequestKind::Server { server_name }, true) => {
+                self.storage.room_crypto_keys(server_name).ok().flatten()
+            }
+            _ => None,
+        };
 
         self.send_command(UiCommand::RespondToRequest {
             target_id: from_id,
@@ -711,6 +761,7 @@ impl MessengerApp {
             accept,
             from_nick: self.nickname.clone(),
             epoch: epoch_for_reply,
+            room_keys,
         });
 
         if accept {
@@ -721,7 +772,6 @@ impl MessengerApp {
     }
 
     fn handle_leave_server(&mut self, server_name: &str) {
-        // Если мы в голосе этой комнаты — сначала выходим из голоса.
         if self.voice_room.as_deref() == Some(server_name) {
             self.voice_room = None;
             self.voice_peers.remove(server_name);
@@ -753,7 +803,6 @@ impl MessengerApp {
         if let Some(my_id) = self.local_short_code.clone() {
             let dm_name = dm_room_name(&my_id, friend_id);
 
-            // Если мы в голосе этой лички — выходим.
             if self.voice_room.as_deref() == Some(dm_name.as_str()) {
                 self.voice_room = None;
                 self.voice_peers.remove(&dm_name);
@@ -848,10 +897,6 @@ impl MessengerApp {
         }
     }
 
-    // --- Управление голосом ------------------------------------------------
-
-    /// Войти в голосовой чат комнаты. Если уже в голосе другой — выходим
-    /// из неё, затем входим в новую.
     fn handle_join_voice(&mut self, server_name: &str) {
         if let Some(current) = self.voice_room.clone() {
             if current != server_name {
@@ -867,19 +912,15 @@ impl MessengerApp {
         });
     }
 
-    /// Выйти из текущего голосового чата.
     fn handle_leave_voice(&mut self) {
         if let Some(room) = self.voice_room.take() {
             if let Some(handle) = &self.audio_handle {
                 handle.flags().set_in_voice(false);
             }
-            self.send_command(UiCommand::LeaveVoice {
-                server_name: room,
-            });
+            self.send_command(UiCommand::LeaveVoice { server_name: room });
         }
     }
 
-    /// Переключить mute микрофона.
     fn toggle_mic_mute(&self) {
         if let Some(handle) = &self.audio_handle {
             let f = handle.flags();
@@ -887,20 +928,30 @@ impl MessengerApp {
         }
     }
 
-    /// Переключить deafen (приём звука).
     fn toggle_deafen(&self) {
         if let Some(handle) = &self.audio_handle {
             let f = handle.flags();
             f.set_deafened(!f.is_deafened());
         }
     }
-}/// Имя личной комнаты для двоих: `dm:<min>:<max>`.
+
+    pub fn safety_number_for_friend(&self, dm_room: &str) -> Option<String> {
+        let my_str = self.local_short_code.as_deref()?;
+        let friend_str = dm_room
+            .strip_prefix("dm:")?
+            .split(':')
+            .find(|&id| id != my_str)?;
+        let my_ep: iroh::EndpointId = my_str.parse().ok()?;
+        let friend_ep: iroh::EndpointId = friend_str.parse().ok()?;
+        Some(safety_number(&my_ep, &friend_ep))
+    }
+}
+
 fn dm_room_name(a: &str, b: &str) -> String {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     format!("dm:{}:{}", lo, hi)
 }
 
-/// Укорачивает длинный ID для показа в UI.
 fn short_id(id: &str) -> String {
     if id.len() <= 12 {
         id.to_string()
@@ -909,30 +960,46 @@ fn short_id(id: &str) -> String {
     }
 }
 
-/// Имя для отображения пира: если `name == id` (Hello ещё не пришёл) —
-/// показываем укороченный EndpointId, иначе — ник из Hello.
-fn peer_display_name(peer: &PeerInfo) -> String {
-    if peer.name == peer.id {
-        short_id(&peer.id)
-    } else {
-        peer.name.clone()
+impl eframe::App for MessengerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain_network_events();
+
+        if !self.theme_applied {
+            if self.dark_theme {
+                ctx.set_visuals(egui::Visuals::dark());
+            } else {
+                ctx.set_visuals(egui::Visuals::light());
+            }
+            self.theme_applied = true;
+        }
+
+        self.draw_top_panel(ui);
+        self.draw_servers_panel(ui);
+        self.draw_central_panel(ui);
+        self.draw_settings_window(&ctx);
+
+        if self.copy_short_code_on_next_frame {
+            if let Some(code) = &self.local_short_code {
+                ctx.copy_text(code.clone());
+                self.status = "ваш short code скопирован в буфер".to_string();
+            }
+            self.copy_short_code_on_next_frame = false;
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
 
-/// Форматирует `timestamp_ms` в HH:MM (UTC).
-fn format_time_hhmm(timestamp_ms: u64) -> String {
-    let total_seconds = timestamp_ms / 1000;
-    let hours = (total_seconds / 3600) % 24;
-    let minutes = (total_seconds / 60) % 60;
-    format!("{:02}:{:02}", hours, minutes)
-}
+
 
 impl MessengerApp {
         fn draw_top_panel(&mut self, ui: &mut egui::Ui) {
         let mut nickname_apply_clicked = false;
         let mut open_settings_clicked = false;
 
-        egui::Panel::top("top_panel").show(ui, |ui| {
+                egui::Panel::top("top_panel").show(ui, |ui| {
+
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
@@ -943,8 +1010,8 @@ impl MessengerApp {
                         .hint_text("ваш ник")
                         .id_salt("nickname_input_top"),
                 );
-                let enter_pressed = response.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter_pressed =
+                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.small_button("✓").clicked() || enter_pressed {
                     nickname_apply_clicked = true;
                 }
@@ -974,21 +1041,17 @@ impl MessengerApp {
         }
         if open_settings_clicked {
             self.show_settings = true;
-            // Обновляем список устройств ввода при открытии окна.
             self.available_inputs = list_input_devices();
         }
     }
 
-    fn draw_servers_panel(&mut self, ui: &mut egui::Ui) {
+        fn draw_servers_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let my_id = self.local_short_code.clone();
-        let servers_snapshot: Vec<SavedServer> =
-            self.storage.servers().iter().cloned().collect();
-        let friends_snapshot: Vec<SavedFriend> =
-            self.storage.friends().iter().cloned().collect();
-        let server_requests: Vec<PendingRequest> =
-            self.storage.server_requests();
-        let friend_requests: Vec<PendingRequest> =
-            self.storage.friend_requests();
+        let servers_snapshot: Vec<SavedServer> = self.storage.servers().to_vec();
+        let friends_snapshot: Vec<SavedFriend> = self.storage.friends().to_vec();
+        let server_requests: Vec<PendingRequest> = self.storage.server_requests();
+        let friend_requests: Vec<PendingRequest> = self.storage.friend_requests();
         let online_counts: HashMap<String, usize> = self
             .peers
             .iter()
@@ -1015,12 +1078,10 @@ impl MessengerApp {
         let mut respond_reject: Option<PendingRequest> = None;
 
         let my_id_for_copy = my_id.clone();
-
-        egui::Panel::left("servers_panel")
+            egui::Panel::left("servers_panel")
             .resizable(true)
             .default_size(240.0)
             .show(ui, |ui| {
-                // ======================= СЕРВЕРЫ =======================
                 ui.horizontal(|ui| {
                     ui.heading("Серверы");
                     if ui.small_button("+").clicked() {
@@ -1029,23 +1090,16 @@ impl MessengerApp {
                 });
                 ui.separator();
 
-                // --- Мини-форма серверов (раскрывается по [+]) ----------
                 if self.show_server_add_form {
                     ui.horizontal(|ui| {
                         if ui
-                            .selectable_label(
-                                self.server_add_tab_create,
-                                "Создать",
-                            )
+                            .selectable_label(self.server_add_tab_create, "Создать")
                             .clicked()
                         {
                             switch_tab_create = true;
                         }
                         if ui
-                            .selectable_label(
-                                !self.server_add_tab_create,
-                                "Войти по ссылке",
-                            )
+                            .selectable_label(!self.server_add_tab_create, "Войти по ссылке")
                             .clicked()
                         {
                             switch_tab_join = true;
@@ -1055,12 +1109,10 @@ impl MessengerApp {
                     if self.server_add_tab_create {
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.server_name_input,
-                                )
-                                .desired_width(130.0)
-                                .hint_text("имя")
-                                .id_salt("server_name_input_left"),
+                                egui::TextEdit::singleline(&mut self.server_name_input)
+                                    .desired_width(130.0)
+                                    .hint_text("имя")
+                                    .id_salt("server_name_input_left"),
                             );
                             if ui.button("Создать").clicked() {
                                 create_clicked = true;
@@ -1068,12 +1120,10 @@ impl MessengerApp {
                         });
                     } else {
                         ui.add(
-                            egui::TextEdit::singleline(
-                                &mut self.server_link_input,
-                            )
-                            .desired_width(210.0)
-                            .hint_text("p2p://server/...")
-                            .id_salt("server_link_input_left"),
+                            egui::TextEdit::singleline(&mut self.server_link_input)
+                                .desired_width(210.0)
+                                .hint_text("p2p://server/...")
+                                .id_salt("server_link_input_left"),
                         );
                         if ui.button("Отправить заявку").clicked() {
                             send_server_request_clicked = true;
@@ -1082,7 +1132,6 @@ impl MessengerApp {
                     ui.separator();
                 }
 
-                // --- Список серверов -----------------------------------
                 let normal_servers: Vec<&SavedServer> = servers_snapshot
                     .iter()
                     .filter(|s| !s.name.starts_with("dm:"))
@@ -1101,14 +1150,11 @@ impl MessengerApp {
                         .max_height(180.0)
                         .show(ui, |ui| {
                             for server in normal_servers {
-                                let is_selected = selected_snapshot.as_deref()
-                                    == Some(server.name.as_str());
-                                let is_active =
-                                    active_snapshot.contains(&server.name);
-                                let online = online_counts
-                                    .get(&server.name)
-                                    .copied()
-                                    .unwrap_or(0);
+                                let is_selected =
+                                    selected_snapshot.as_deref() == Some(server.name.as_str());
+                                let is_active = active_snapshot.contains(&server.name);
+                                let online =
+                                    online_counts.get(&server.name).copied().unwrap_or(0);
                                 let display_online =
                                     if is_active { online + 1 } else { online };
 
@@ -1118,40 +1164,29 @@ impl MessengerApp {
                                     } else {
                                         ("○", egui::Color32::DARK_GRAY)
                                     };
-                                    ui.label(
-                                        egui::RichText::new(dot).color(dot_color),
-                                    );
+                                    ui.label(egui::RichText::new(dot).color(dot_color));
 
                                     if ui
-                                        .selectable_label(
-                                            is_selected,
-                                            &server.name,
-                                        )
+                                        .selectable_label(is_selected, &server.name)
                                         .clicked()
                                     {
-                                        selected_clicked =
-                                            Some(server.name.clone());
+                                        selected_clicked = Some(server.name.clone());
                                     }
 
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "({})",
-                                            display_online
-                                        ))
-                                        .small()
-                                        .color(egui::Color32::GRAY),
+                                        egui::RichText::new(format!("({})", display_online))
+                                            .small()
+                                            .color(egui::Color32::GRAY),
                                     );
 
-                                    if ui.small_button("✖").clicked() {
-                                        leave_clicked =
-                                            Some(server.name.clone());
+                                    if ui.small_button("✕").clicked() {
+                                        leave_clicked = Some(server.name.clone());
                                     }
                                 });
                             }
                         });
                 }
 
-                // --- Заявки на сервер ----------------------------------
                 if !server_requests.is_empty() {
                     ui.separator();
                     ui.label(
@@ -1164,9 +1199,7 @@ impl MessengerApp {
                     );
                     for req in &server_requests {
                         let server_name = match &req.kind {
-                            RequestKind::Server { server_name } => {
-                                server_name.clone()
-                            }
+                            RequestKind::Server { server_name } => server_name.clone(),
                             _ => String::new(),
                         };
                         ui.horizontal(|ui| {
@@ -1180,17 +1213,15 @@ impl MessengerApp {
                             if ui.small_button("✓").clicked() {
                                 respond_accept = Some(req.clone());
                             }
-                            if ui.small_button("✖").clicked() {
+                            if ui.small_button("✕").clicked() {
                                 respond_reject = Some(req.clone());
                             }
                         });
                     }
                 }
-
                 ui.separator();
                 ui.separator();
 
-                // ======================= ДРУЗЬЯ ========================
                 ui.horizontal(|ui| {
                     ui.heading("Друзья");
                     if ui.small_button("+").clicked() {
@@ -1199,9 +1230,8 @@ impl MessengerApp {
                 });
                 ui.separator();
 
-                // --- Мини-форма друзей ---------------------------------
                 if self.show_friend_add_form {
-                    if ui.button("Моя ссылка в друзья").clicked() {
+                    if ui.button("Копировать ссылку в друзья").clicked() {
                         copy_my_friend_link = true;
                     }
                     ui.add(
@@ -1216,7 +1246,6 @@ impl MessengerApp {
                     ui.separator();
                 }
 
-                // --- Список друзей -------------------------------------
                 if friends_snapshot.is_empty() {
                     ui.label(
                         egui::RichText::new("пока нет друзей")
@@ -1239,10 +1268,7 @@ impl MessengerApp {
                                     .unwrap_or(false);
                                 let is_selected = dm_name
                                     .as_ref()
-                                    .map(|n| {
-                                        selected_snapshot.as_deref()
-                                            == Some(n.as_str())
-                                    })
+                                    .map(|n| selected_snapshot.as_deref() == Some(n.as_str()))
                                     .unwrap_or(false);
 
                                 ui.horizontal(|ui| {
@@ -1251,9 +1277,7 @@ impl MessengerApp {
                                     } else {
                                         ("○", egui::Color32::DARK_GRAY)
                                     };
-                                    ui.label(
-                                        egui::RichText::new(dot).color(dot_color),
-                                    );
+                                    ui.label(egui::RichText::new(dot).color(dot_color));
 
                                     let display = if friend.nickname.is_empty() {
                                         short_id(&friend.id)
@@ -1261,25 +1285,20 @@ impl MessengerApp {
                                         friend.nickname.clone()
                                     };
 
-                                    if ui
-                                        .selectable_label(is_selected, &display)
-                                        .clicked()
-                                    {
+                                    if ui.selectable_label(is_selected, &display).clicked() {
                                         if let Some(ref n) = dm_name {
                                             friend_clicked = Some(n.clone());
                                         }
                                     }
 
-                                    if ui.small_button("✖").clicked() {
-                                        remove_friend_clicked =
-                                            Some(friend.id.clone());
+                                    if ui.small_button("✕").clicked() {
+                                        remove_friend_clicked = Some(friend.id.clone());
                                     }
                                 });
                             }
                         });
                 }
 
-                // --- Заявки в друзья -----------------------------------
                 if !friend_requests.is_empty() {
                     ui.separator();
                     ui.label(
@@ -1292,13 +1311,11 @@ impl MessengerApp {
                     );
                     for req in &friend_requests {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&req.from_nick).small(),
-                            );
+                            ui.label(egui::RichText::new(&req.from_nick).small());
                             if ui.small_button("✓").clicked() {
                                 respond_accept = Some(req.clone());
                             }
-                            if ui.small_button("✖").clicked() {
+                            if ui.small_button("✕").clicked() {
                                 respond_reject = Some(req.clone());
                             }
                         });
@@ -1306,7 +1323,6 @@ impl MessengerApp {
                 }
             });
 
-        // --- Применение действий ------------------------------------------
         if toggle_server_form {
             self.show_server_add_form = !self.show_server_add_form;
         }
@@ -1331,9 +1347,8 @@ impl MessengerApp {
         if copy_my_friend_link {
             if let Some(code) = my_id_for_copy.clone() {
                 let link = InviteLink::format_friend(&code);
-                ui.ctx().copy_text(link);
-                self.status =
-                    "ссылка в друзья скопирована в буфер обмена".to_string();
+                ctx.copy_text(link);
+                self.status = "ссылка в друзья скопирована в буфер обмена".to_string();
             }
         }
         if let Some(req) = respond_accept {
@@ -1355,15 +1370,15 @@ impl MessengerApp {
             self.handle_remove_friend(&friend_id);
         }
     }
-
     fn draw_central_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let mut kick_action: Option<String> = None;
         let mut join_voice_clicked = false;
         let mut leave_voice_clicked = false;
         let mut mute_clicked = false;
         let mut deafen_clicked = false;
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(selected) = self.selected_server.clone() else {
                 ui.centered_and_justified(|ui| {
                     ui.label(
@@ -1381,17 +1396,15 @@ impl MessengerApp {
             let is_active = self.active_servers.contains(&selected);
             let local_code_snapshot = self.local_short_code.clone();
             let owner_id = self.storage.owner_id(&selected);
-            let is_owner = !is_dm
-                && local_code_snapshot.as_deref() == Some(owner_id.as_str());
-            let in_voice_this_room =
-                self.voice_room.as_deref() == Some(selected.as_str());
+            let is_owner =
+                !is_dm && local_code_snapshot.as_deref() == Some(owner_id.as_str());
+            let in_voice_this_room = self.voice_room.as_deref() == Some(selected.as_str());
             let voice_peers_snapshot: HashSet<String> = self
                 .voice_peers
                 .get(&selected)
                 .cloned()
                 .unwrap_or_default();
 
-            // --- Заголовок + «Пригласить» + кнопки голоса ------------------
             ui.horizontal(|ui| {
                 let title = if is_dm {
                     format!("Личный чат: {}", short_id(&selected))
@@ -1421,9 +1434,8 @@ impl MessengerApp {
                 if !is_dm && is_active && !owner_id.is_empty() {
                     ui.separator();
                     if ui.button("Пригласить").clicked() {
-                        let link =
-                            InviteLink::format_server(&selected, &owner_id);
-                        ui.ctx().copy_text(link);
+                        let link = InviteLink::format_server(&selected, &owner_id);
+                        ctx.copy_text(link);
                         self.status = format!(
                             "приглашение на '{}' скопировано в буфер",
                             selected
@@ -1439,20 +1451,12 @@ impl MessengerApp {
                         }
                         if let Some(handle) = &self.audio_handle {
                             let muted = handle.flags().is_mic_muted();
-                            let label = if muted {
-                                "🔇 Микрофон"
-                            } else {
-                                "🎤 Микрофон"
-                            };
+                            let label = if muted { "🔇 Микрофон" } else { "🎤 Микрофон" };
                             if ui.button(label).clicked() {
                                 mute_clicked = true;
                             }
                             let deafened = handle.flags().is_deafened();
-                            let dlabel = if deafened {
-                                "🔇 Звук"
-                            } else {
-                                "🔊 Звук"
-                            };
+                            let dlabel = if deafened { "🔇 Звук" } else { "🔊 Звук" };
                             if ui.button(dlabel).clicked() {
                                 deafen_clicked = true;
                             }
@@ -1463,7 +1467,27 @@ impl MessengerApp {
                 }
             });
 
-            // --- Участники (только для серверов) ---------------------------
+            if is_dm {
+                if let Some(safety) = self.safety_number_for_friend(&selected) {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Safety Number:")
+                                .small()
+                                .color(egui::Color32::GRAY),
+                        );
+                        ui.label(
+                            egui::RichText::new(&safety)
+                                .monospace()
+                                .strong()
+                                .color(egui::Color32::LIGHT_YELLOW),
+                        );
+                        if ui.small_button("⧉").on_hover_text("Скопировать").clicked() {
+                            ctx.copy_text(safety.clone());
+                            self.status = "Safety Number скопирован".to_string();
+                        }
+                    });
+                }
+            }
             if is_active && !is_dm {
                 let peers_snapshot: Vec<PeerInfo> = self
                     .peers
@@ -1483,7 +1507,6 @@ impl MessengerApp {
                                     .color(egui::Color32::GRAY),
                             );
 
-                            // 1. Сначала всегда показываем себя.
                             ui.horizontal(|ui| {
                                 if is_owner {
                                     ui.label("👑");
@@ -1491,9 +1514,7 @@ impl MessengerApp {
                                 if in_voice_this_room {
                                     ui.label("🔊");
                                 }
-                                ui.label(
-                                    egui::RichText::new(&self.nickname).small(),
-                                );
+                                ui.label(egui::RichText::new(&self.nickname).small());
                                 ui.label(
                                     egui::RichText::new("(вы)")
                                         .small()
@@ -1501,18 +1522,15 @@ impl MessengerApp {
                                 );
                             });
 
-                            // 2. Остальные пиры.
                             for peer in &peers_snapshot {
-                                let is_self = local_code_snapshot
-                                    .as_deref()
+                                let is_self = local_code_snapshot.as_deref()
                                     == Some(peer.id.as_str());
                                 if is_self {
                                     continue;
                                 }
                                 let is_host = peer.is_host || owner_id == peer.id;
                                 let display_name = peer_display_name(peer);
-                                let peer_in_voice =
-                                    voice_peers_snapshot.contains(&peer.id);
+                                let peer_in_voice = voice_peers_snapshot.contains(&peer.id);
 
                                 ui.horizontal(|ui| {
                                     if is_host {
@@ -1521,9 +1539,7 @@ impl MessengerApp {
                                     if peer_in_voice {
                                         ui.label("🔊");
                                     }
-                                    ui.label(
-                                        egui::RichText::new(&display_name).small(),
-                                    );
+                                    ui.label(egui::RichText::new(&display_name).small());
                                     if is_owner {
                                         if ui.small_button("Кик").clicked() {
                                             kick_action = Some(peer.id.clone());
@@ -1536,9 +1552,7 @@ impl MessengerApp {
                 ui.separator();
             }
 
-            // --- Лог чата ---------------------------------------------------
-            let messages =
-                self.messages.get(&selected).cloned().unwrap_or_default();
+            let messages = self.messages.get(&selected).cloned().unwrap_or_default();
             let should_scroll = self.scroll_to_bottom;
             let available_height = ui.available_height() - 40.0;
 
@@ -1559,7 +1573,6 @@ impl MessengerApp {
 
             ui.separator();
 
-            // --- Поле ввода + кнопка «Отправить» ---------------------------
             ui.horizontal(|ui| {
                 let text_edit = egui::TextEdit::singleline(&mut self.input_text)
                     .desired_width(ui.available_width() - 90.0)
@@ -1572,8 +1585,8 @@ impl MessengerApp {
                 let response = ui.add_enabled(is_active, text_edit);
 
                 let can_send = is_active && !self.input_text.trim().is_empty();
-                let enter_pressed = response.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter_pressed =
+                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let send_clicked = ui
                     .add_enabled(can_send, egui::Button::new("Отправить"))
                     .clicked();
@@ -1591,7 +1604,6 @@ impl MessengerApp {
             });
         });
 
-        // --- Применение действий --------------------------------------------
         if let Some(peer_id) = kick_action {
             if let Some(server) = self.selected_server.clone() {
                 self.handle_kick(&server, &peer_id);
@@ -1612,7 +1624,6 @@ impl MessengerApp {
             self.toggle_deafen();
         }
     }
-
     fn draw_message(&self, ui: &mut egui::Ui, msg: &ChatMessage) {
         match msg.kind {
             MessageKind::System => {
@@ -1639,7 +1650,8 @@ impl MessengerApp {
             }
         }
         ui.add_space(2.0);
-}
+    }
+
     fn draw_settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
@@ -1660,7 +1672,6 @@ impl MessengerApp {
         let was_open = self.show_settings;
         self.show_settings = open;
 
-        // При закрытии окна настроек выключаем режим «Прослушать себя».
         if was_open && !self.show_settings {
             if let Some(handle) = &self.audio_handle {
                 handle.set_self_monitor(false);
@@ -1669,7 +1680,6 @@ impl MessengerApp {
     }
 
     fn draw_settings_body(&mut self, ui: &mut egui::Ui) {
-        // ======================= 1. Внешний вид =========================
         ui.heading("Внешний вид");
         ui.add_space(4.0);
 
@@ -1685,7 +1695,6 @@ impl MessengerApp {
             } else {
                 ui.ctx().set_visuals(egui::Visuals::light());
             }
-            self.theme_applied = true;
             if let Err(e) = self.storage.set_dark_theme(new_dark) {
                 warn!("не удалось сохранить тему: {e:#}");
             }
@@ -1694,11 +1703,9 @@ impl MessengerApp {
         ui.add_space(8.0);
         ui.separator();
 
-        // ======================= 2. Аудио ===============================
         ui.heading("Аудио");
         ui.add_space(4.0);
 
-        // --- Выбор микрофона ------------------------------------------
         ui.horizontal(|ui| {
             ui.label("Микрофон:");
             let selected_label = self
@@ -1710,7 +1717,6 @@ impl MessengerApp {
                 .selected_text(selected_label)
                 .width(260.0)
                 .show_ui(ui, |ui| {
-                    // Пункт «По умолчанию».
                     let default_selected = self.selected_input.is_none();
                     if ui
                         .selectable_label(default_selected, "По умолчанию")
@@ -1726,11 +1732,9 @@ impl MessengerApp {
                         }
                     }
 
-                    // Список доступных устройств.
                     let inputs = self.available_inputs.clone();
                     for dev in &inputs {
-                        let selected = self.selected_input.as_deref()
-                            == Some(dev.as_str());
+                        let selected = self.selected_input.as_deref() == Some(dev.as_str());
                         if ui.selectable_label(selected, dev).clicked() && !selected {
                             self.selected_input = Some(dev.clone());
                             if let Err(e) =
@@ -1748,7 +1752,6 @@ impl MessengerApp {
 
         ui.add_space(6.0);
 
-        // --- Громкость собеседников (0%–200%) -------------------------
         let mut vol = self
             .audio_handle
             .as_ref()
@@ -1775,7 +1778,7 @@ impl MessengerApp {
         });
 
         ui.add_space(6.0);
-        // --- Усиление микрофона (50%–500%) ----------------------------
+
         let mut gain = self
             .audio_handle
             .as_ref()
@@ -1803,152 +1806,56 @@ impl MessengerApp {
 
         ui.add_space(6.0);
 
-        // --- Подавление эха -------------------------------------------
-        let mut echo_cancel = self
-            .audio_handle
-            .as_ref()
-            .map(|h| h.flags().is_echo_cancel())
-            .unwrap_or_else(|| self.storage.echo_cancel());
-
-        if ui
-            .checkbox(&mut echo_cancel, "Подавление эха (для работы без наушников)")
-            .changed()
-        {
-            if let Some(handle) = &self.audio_handle {
-                handle.set_echo_cancel(echo_cancel);
+        let mut noise_gate = self.storage.noise_gate();
+        ui.horizontal(|ui| {
+            ui.label("Шумоподавление (порог):");
+            if ui
+                .add(
+                    egui::Slider::new(&mut noise_gate, 0.0..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .show_value(true),
+                )
+                .changed()
+            {
+                if let Err(e) = self.storage.set_noise_gate(noise_gate) {
+                    warn!("не удалось сохранить noise_gate: {e:#}");
+                }
             }
+        });
+
+        ui.add_space(6.0);
+
+        let mut echo_cancel = self.storage.echo_cancel();
+        if ui.checkbox(&mut echo_cancel, "Эхоподавление").changed() {
             if let Err(e) = self.storage.set_echo_cancel(echo_cancel) {
                 warn!("не удалось сохранить echo_cancel: {e:#}");
             }
         }
 
-        // --- Порог шумоподавления (Noise Gate) ------------------------
-        let mut gate = self
-            .audio_handle
-            .as_ref()
-            .map(|h| h.flags().noise_gate())
-            .unwrap_or_else(|| self.storage.noise_gate());
-
-        ui.horizontal(|ui| {
-            ui.label("Шумоподавление (Noise Gate):");
-            if ui
-                .add(
-                    egui::Slider::new(&mut gate, 0.0..=0.2)
-                        .custom_formatter(|v, _| format!("{:.3}", v))
-                        .show_value(true),
-                )
-                .changed()
-            {
-                if let Some(handle) = &self.audio_handle {
-                    handle.set_noise_gate(gate);
-                }
-                if let Err(e) = self.storage.set_noise_gate(gate) {
-                    warn!("не удалось сохранить noise gate: {e:#}");
-                }
-            }
-        });
-
         ui.add_space(8.0);
         ui.separator();
 
-        // ======================= 3. Проверка микрофона ==================
-        ui.heading("Проверка микрофона");
+        ui.heading("Прочее");
         ui.add_space(4.0);
 
-        let level = self
-            .audio_handle
-            .as_ref()
-            .map(|h| h.mic_level())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-
-        ui.add(
-            egui::ProgressBar::new(level)
-                .desired_width(380.0)
-                .text(if level < 0.01 {
-                    "тишина".to_string()
-                } else {
-                    format!("{:.0}%", level * 100.0)
-                }),
-        );
-
-        ui.add_space(6.0);
-
-        let is_self_monitor = self
-            .audio_handle
-            .as_ref()
-            .map(|h| h.flags().is_self_monitor())
-            .unwrap_or(false);
-
-        let btn_label = if is_self_monitor {
-            "Остановить тест"
-        } else {
-            "Прослушать себя (Эхо-тест)"
-        };
-
-        ui.horizontal(|ui| {
-            if ui.button(btn_label).clicked() {
-                if let Some(handle) = &self.audio_handle {
-                    handle.set_self_monitor(!is_self_monitor);
-                } else {
-                    self.status =
-                        "аудио-движок не инициализирован — тест недоступен"
-                            .to_string();
-                }
-            }
-        });
-
-        ui.add_space(2.0);
-
-        ui.label(
-            egui::RichText::new(
-                "Во время теста ваши кадры с микрофона воспроизводятся локально. \
-                 Отключается автоматически при закрытии окна настроек.",
-            )
-            .small()
-            .color(egui::Color32::GRAY),
-        );
+        if ui.button("Покинуть все комнаты и закрыть").clicked() {
+            self.send_command(UiCommand::Shutdown);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
-impl eframe::App for MessengerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // 1. Вычитываем все накопленные сетевые события.
-        self.drain_network_events();
 
-        // 2. Первичная установка темы (один раз на первом кадре).
-        if !self.theme_applied {
-            if self.dark_theme {
-                ui.ctx().set_visuals(egui::Visuals::dark());
-            } else {
-                ui.ctx().set_visuals(egui::Visuals::light());
-            }
-            self.theme_applied = true;
-        }
+fn format_time_hhmm(timestamp_ms: u64) -> String {
+    let total_seconds = timestamp_ms / 1000;
+    let hours = (total_seconds / 3600) % 24;
+    let minutes = (total_seconds / 60) % 60;
+    format!("{:02}:{:02}", hours, minutes)
+}
 
-        // 3. Автоматическое копирование short_code (после handle_create).
-        if self.copy_short_code_on_next_frame {
-            if let Some(code) = self.local_short_code.clone() {
-                ui.ctx().copy_text(code);
-                self.status =
-                    "короткий код скопирован в буфер обмена".to_string();
-            }
-            self.copy_short_code_on_next_frame = false;
-        }
-
-        // 4. Панели в правильном порядке.
-        self.draw_top_panel(ui);
-        self.draw_servers_panel(ui);
-        self.draw_central_panel(ui);
-
-        // 5. Модальное окно настроек (поверх всего).
-        self.draw_settings_window(ui.ctx());
-
-        // 6. Периодическая перерисовка.
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(100));
-    }
-
-    fn on_exit(&mut self) {
-        let _ = self.ui_tx.try_send(UiCommand::Shutdown);
+fn peer_display_name(peer: &PeerInfo) -> String {
+    if peer.name == peer.id {
+        short_id(&peer.id)
+    } else {
+        peer.name.clone()
     }
 }

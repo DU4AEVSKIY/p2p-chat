@@ -1,42 +1,53 @@
-//! Сетевой слой: iroh Endpoint + iroh-gossip + Router + mDNS + медиа-протокол.
-//!
-//! Мульти-комнаты + обмен никами (Hello) + криптографический кик +
-//! персональный Inbox для заявок + голосовой чат через отдельный ALPN
-//! (`MEDIA_ALPN`).
-
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_lite::StreamExt;
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId, SecretKey};
-use iroh_gossip::api::{Event, GossipReceiver, GossipSender, GossipTopic};
+use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
 use iroh_gossip::net::Gossip;
 use iroh_gossip::proto::TopicId;
 use iroh_gossip::ALPN;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::audio::AudioHandle;
 use crate::channels::{NetworkEvent, NetworkEventTx, UiCommand, UiCommandRx};
+use crate::crypto::{
+    derive_dm_shared_secret, double_decrypt, double_encrypt, sign_packet, verify_packet,
+    RoomCryptoKeys,
+};
 use crate::models::{
-    inbox_topic_id, new_id, topic_id_from_server_name, ChatMessage, MediaPacket,
-    PeerInfo, PendingRequest, RequestKind, WirePacket, MEDIA_ALPN,
+    new_id, now_ms, topic_id_from_server_name, ChatMessage, InnerMediaPayload,
+    InnerWirePayload, MediaPacket, PeerInfo, PendingRequest, RequestKind, WirePacket,
 };
 
-/// Внутренние события от `receive_loop` к основному циклу.
-#[derive(Debug)]
-enum InternalEvent {
-    Resubscribe { server_name: String, new_epoch: u64 },
-    Kicked { server_name: String },
+pub const MEDIA_ALPN: &[u8] = b"p2p-messenger/media/1";
+
+const B3_DM_INNER: &str = "p2p-chat/dm/inner";
+const B3_DM_OUTER: &str = "p2p-chat/dm/outer";
+
+fn inbox_topic_id(peer_id: &str) -> [u8; 32] {
+    let input = format!("p2p-messenger/inbox/v1/{}", peer_id.trim());
+    *blake3::hash(input.as_bytes()).as_bytes()
 }
 
-/// Разделяемое состояние комнаты.
+#[derive(Debug)]
+enum InternalEvent {
+    Resubscribe {
+        server_name: String,
+        new_epoch: u64,
+    },
+    Kicked {
+        server_name: String,
+    },
+}
+
 #[derive(Debug)]
 struct RoomState {
     owner_id: String,
@@ -47,7 +58,33 @@ struct RoomState {
     history: Vec<ChatMessage>,
     nickname: String,
     peer_names: HashMap<String, String>,
-    hello_sent_to: HashSet<String>,
+    crypto: RoomCrypto,
+    msg_counter: u32,
+}
+
+#[derive(Debug, Clone)]
+enum RoomCrypto {
+    Server(RoomCryptoKeys),
+    Dm { inner: [u8; 32], outer: [u8; 32] },
+    None,
+}
+
+impl RoomCrypto {
+    fn inner(&self) -> Option<&[u8; 32]> {
+        match self {
+            RoomCrypto::Server(k) => Some(k.inner_key()),
+            RoomCrypto::Dm { inner, .. } => Some(inner),
+            RoomCrypto::None => None,
+        }
+    }
+
+    fn outer(&self) -> Option<&[u8; 32]> {
+        match self {
+            RoomCrypto::Server(k) => Some(k.outer_key()),
+            RoomCrypto::Dm { outer, .. } => Some(outer),
+            RoomCrypto::None => None,
+        }
+    }
 }
 
 impl RoomState {
@@ -57,6 +94,7 @@ impl RoomState {
         banned_peers: Vec<String>,
         history: Vec<ChatMessage>,
         nickname: String,
+        crypto: RoomCrypto,
     ) -> Self {
         Self {
             owner_id,
@@ -67,7 +105,8 @@ impl RoomState {
             history,
             nickname,
             peer_names: HashMap::new(),
-            hello_sent_to: HashSet::new(),
+            crypto,
+            msg_counter: 0,
         }
     }
 
@@ -105,9 +144,52 @@ struct ActiveRoom {
     server_name: String,
     topic_id: TopicId,
     local_id: EndpointId,
+    secret_key: [u8; 32],
+    is_dm: bool,
 }
 
 impl ActiveRoom {
+    async fn seal_wire_payload(&self, payload: InnerWirePayload) -> Result<Vec<u8>> {
+        let (inner, outer, epoch, msg_n) = {
+            let mut st = self.state.lock().await;
+            let inner = *st
+                .crypto
+                .inner()
+                .ok_or_else(|| anyhow!("room crypto не инициализирован (inner)"))?;
+            let outer = *st
+                .crypto
+                .outer()
+                .ok_or_else(|| anyhow!("room crypto не инициализирован (outer)"))?;
+            let n = st.msg_counter;
+            st.msg_counter = st.msg_counter.wrapping_add(1);
+            (inner, outer, st.epoch, n)
+        };
+
+        let plain = serde_json::to_vec(&payload).context("сериализация InnerWirePayload")?;
+        let ciphertext =
+            double_encrypt(&plain, &inner, &outer).context("double_encrypt (wire)")?;
+
+        let local_str = self.local_id.to_string();
+        let mut signed_data =
+            Vec::with_capacity(local_str.len() + 8 + 4 + ciphertext.len());
+        signed_data.extend_from_slice(local_str.as_bytes());
+        signed_data.extend_from_slice(&epoch.to_le_bytes());
+        signed_data.extend_from_slice(&msg_n.to_le_bytes());
+        signed_data.extend_from_slice(&ciphertext);
+
+        let signature = sign_packet(&self.secret_key, &signed_data);
+
+        let envelope = WirePacket::EncryptedEnvelope {
+            sender_id: local_str,
+            epoch,
+            ephemeral_pub: None,
+            msg_n,
+            ciphertext,
+            signature,
+        };
+        serde_json::to_vec(&envelope).context("сериализация WirePacket::EncryptedEnvelope")
+    }
+
     async fn broadcast_chat(&self, msg: &ChatMessage) -> Result<()> {
         {
             let mut st = self.state.lock().await;
@@ -115,29 +197,23 @@ impl ActiveRoom {
                 st.history.push(msg.clone());
             }
         }
-        let packet = WirePacket::Chat(msg.clone());
-        let bytes = serde_json::to_vec(&packet)
-            .context("сериализация WirePacket::Chat")?;
+        let payload = InnerWirePayload::Chat {
+            message: msg.clone(),
+        };
+        let bytes = self.seal_wire_payload(payload).await?;
         self.sender
             .broadcast(bytes.into())
             .await
-            .context("GossipSender::broadcast")?;
+            .context("GossipSender::broadcast (chat)")?;
         Ok(())
     }
 
-    async fn broadcast_kick(
-        &self,
-        target_id: &str,
-        new_epoch: u64,
-        owner_id: &str,
-    ) -> Result<()> {
-        let packet = WirePacket::KickPeer {
+    async fn broadcast_kick(&self, target_id: &str, owner_id: &str) -> Result<()> {
+        let payload = InnerWirePayload::Kick {
             target_id: target_id.to_string(),
-            new_epoch,
-            owner_id: owner_id.to_string(),
+            reason: Some(format!("kicked by {owner_id}")),
         };
-        let bytes = serde_json::to_vec(&packet)
-            .context("сериализация WirePacket::KickPeer")?;
+        let bytes = self.seal_wire_payload(payload).await?;
         self.sender
             .broadcast(bytes.into())
             .await
@@ -145,13 +221,12 @@ impl ActiveRoom {
         Ok(())
     }
 
-    async fn broadcast_hello(&self, local_id: &str, nickname: &str) -> Result<()> {
-        let packet = WirePacket::Hello {
-            sender_id: local_id.to_string(),
-            nickname: nickname.to_string(),
+    async fn broadcast_hello(&self, nickname: &str, is_host: bool) -> Result<()> {
+        let payload = InnerWirePayload::Hello {
+            name: nickname.to_string(),
+            is_host,
         };
-        let bytes = serde_json::to_vec(&packet)
-            .context("сериализация WirePacket::Hello")?;
+        let bytes = self.seal_wire_payload(payload).await?;
         self.sender
             .broadcast(bytes.into())
             .await
@@ -160,12 +235,11 @@ impl ActiveRoom {
     }
 
     async fn broadcast_voice_state(&self, local_id: &str, in_voice: bool) -> Result<()> {
-        let packet = WirePacket::VoiceState {
-            sender_id: local_id.to_string(),
+        let payload = InnerWirePayload::VoiceState {
+            peer_id: local_id.to_string(),
             in_voice,
         };
-        let bytes = serde_json::to_vec(&packet)
-            .context("сериализация WirePacket::VoiceState")?;
+        let bytes = self.seal_wire_payload(payload).await?;
         self.sender
             .broadcast(bytes.into())
             .await
@@ -179,82 +253,95 @@ impl ActiveRoom {
     }
 }
 
-/// Укорачивает длинный EndpointId для показа в системных сообщениях.
-fn short_id_string(id: &str) -> String {
-    if id.len() <= 12 {
-        id.to_string()
-    } else {
-        format!("{}…{}", &id[..8], &id[id.len() - 4..])
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Медиа-протокол (голос, будущий экран)
-// ---------------------------------------------------------------------------
-
-/// Обработчик входящих медиа-соединений по `MEDIA_ALPN`.
-///
-/// Читает QUIC-датаграммы, десериализует `MediaPacket` и для `VoiceFrame`
-/// воспроизводит звук **только** если `room_name` совпадает с активной
-/// голосовой комнатой (`active_voice_room`). Это защищает от случайного
-/// воспроизведения кадров из чужих комнат/личек, если на один и тот же
-/// узел приходят голосовые потоки из нескольких мест.
 #[derive(Debug)]
 struct MediaProtocol {
     audio_handle: Option<AudioHandle>,
     active_voice_room: Arc<Mutex<Option<String>>>,
+    room_keys: Arc<Mutex<HashMap<String, RoomCrypto>>>,
 }
 
 impl ProtocolHandler for MediaProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         loop {
             match connection.read_datagram().await {
-                Ok(bytes) => {
-                    match serde_json::from_slice::<MediaPacket>(&bytes) {
-                        Ok(MediaPacket::VoiceFrame { room_name, pcm16 }) => {
-                            let is_active = {
-                                let guard = self.active_voice_room.lock().await;
-                                guard.as_deref() == Some(room_name.as_str())
-                            };
-                            if !is_active {
-                                debug!(
-                                    "media: VoiceFrame для '{}' проигнорирован \
-                                     (не активная голосовая комната)",
-                                    room_name
-                                );
+                Ok(bytes) => match serde_json::from_slice::<MediaPacket>(&bytes) {
+                    Ok(MediaPacket::EncryptedMedia {
+                        room_name,
+                        sender_id,
+                        ciphertext,
+                        signature,
+                    }) => {
+                        let mut signed_data = Vec::new();
+                        signed_data.extend_from_slice(room_name.as_bytes());
+                        signed_data.extend_from_slice(sender_id.as_bytes());
+                        signed_data.extend_from_slice(&ciphertext);
+
+                        let sender_id_parsed = match sender_id.parse::<EndpointId>() {
+                            Ok(id) => id,
+                            Err(e) => {
+                                warn!("media: некорректный sender_id '{sender_id}': {e}");
                                 continue;
                             }
+                        };
 
-                            debug!(
-                                "media: получен VoiceFrame для '{}' ({} байт)",
-                                room_name,
-                                pcm16.len()
-                            );
-                            if let Some(handle) = &self.audio_handle {
-                                handle.play_pcm16(&pcm16);
+                        if !verify_packet(&sender_id_parsed, &signed_data, &signature) {
+                            warn!("media: неверная подпись от {sender_id} — отбрасываем");
+                            continue;
+                        }
+
+                        let (inner, outer) = {
+                            let keys = self.room_keys.lock().await;
+                            match keys.get(&room_name) {
+                                Some(RoomCrypto::Server(k)) => (*k.inner_key(), *k.outer_key()),
+                                Some(RoomCrypto::Dm { inner, outer }) => (*inner, *outer),
+                                _ => {
+                                    debug!("media: нет ключей для '{room_name}' — отбрасываем");
+                                    continue;
+                                }
                             }
-                        }
-                        Ok(MediaPacket::ScreenFrame {
-                            room_name,
-                            width,
-                            height,
-                            jpeg_data,
-                        }) => {
-                            debug!(
-                                "media: получен ScreenFrame для '{}' ({}x{}, {} байт JPEG) — пока игнорируем",
-                                room_name,
-                                width,
-                                height,
-                                jpeg_data.len()
-                            );
-                        }
-                        Err(e) => {
-                            warn!("media: не удалось десериализовать MediaPacket: {e:#}");
+                        };
+
+                        let plain = match double_decrypt(&ciphertext, &inner, &outer) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warn!("media: double_decrypt ('{room_name}') ошибка: {e:#}");
+                                continue;
+                            }
+                        };
+
+                        let payload: InnerMediaPayload = match serde_json::from_slice(&plain) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warn!("media: десериализация InnerMediaPayload: {e:#}");
+                                continue;
+                            }
+                        };
+
+                        match payload {
+                            InnerMediaPayload::VoiceFrame {
+                                room_name: rn,
+                                pcm16,
+                            } => {
+                                let is_active = {
+                                    let guard = self.active_voice_room.lock().await;
+                                    guard.as_deref() == Some(rn.as_str())
+                                };
+                                if !is_active {
+                                    continue;
+                                }
+                                if let Some(handle) = &self.audio_handle {
+                                    handle.play_pcm16(&pcm16);
+                                }
+                            }
+                            InnerMediaPayload::ScreenFrame { .. } => {}
                         }
                     }
-                }
+                    Err(e) => {
+                        warn!("media: ошибка разбора MediaPacket: {e:#}");
+                    }
+                },
                 Err(e) => {
-                    debug!("media: соединение закрыто или ошибка чтения: {e}");
+                    debug!("media: соединение закрыто: {e}");
                     break;
                 }
             }
@@ -263,33 +350,43 @@ impl ProtocolHandler for MediaProtocol {
     }
 }
 
-/// Отправляет `MediaPacket` указанному пиру через `MEDIA_ALPN`.
-///
-/// Соединения кэшируются в `media_conns`: если уже есть живое
-/// соединение с `peer_id` (`close_reason().is_none()`), используется оно.
-/// Если нет — открывается новое и сохраняется в кэш.
-///
-/// Никаких `sleep`/`close` на каждый кадр: голос идёт на ~50 fps,
-/// постоянное переподключение создавало бы лавину QUIC handshake'ов.
-/// Если `send_datagram` вернул ошибку (соединение успело закрыться),
-/// запись удаляется из кэша — на следующем кадре произойдёт
-/// переподключение.
+#[allow(clippy::too_many_arguments)]
 async fn send_media_packet(
     endpoint: &Endpoint,
     media_conns: &Arc<Mutex<HashMap<EndpointId, Connection>>>,
     peer_id: EndpointId,
-    packet: &MediaPacket,
+    room_name: &str,
+    payload: InnerMediaPayload,
+    local_id: EndpointId,
+    inner_key: &[u8; 32],
+    outer_key: &[u8; 32],
+    secret_key: &[u8; 32],
 ) -> Result<()> {
-    // 1. Попытаться взять готовое соединение из кэша.
+    let plain = serde_json::to_vec(&payload).context("сериализация InnerMediaPayload")?;
+    let ciphertext =
+        double_encrypt(&plain, inner_key, outer_key).context("double_encrypt (media)")?;
+
+    let local_str = local_id.to_string();
+    let mut signed_data = Vec::new();
+    signed_data.extend_from_slice(room_name.as_bytes());
+    signed_data.extend_from_slice(local_str.as_bytes());
+    signed_data.extend_from_slice(&ciphertext);
+    let signature = sign_packet(secret_key, &signed_data);
+
+    let packet = MediaPacket::EncryptedMedia {
+        room_name: room_name.to_string(),
+        sender_id: local_str,
+        ciphertext,
+        signature,
+    };
+
     let existing = {
         let guard = media_conns.lock().await;
         guard.get(&peer_id).cloned()
     };
-
     let conn = match existing {
         Some(c) if c.close_reason().is_none() => c,
         _ => {
-            // 2. Открыть новое соединение и сохранить в кэш.
             let new_conn = endpoint
                 .connect(peer_id, MEDIA_ALPN)
                 .await
@@ -300,58 +397,28 @@ async fn send_media_packet(
         }
     };
 
-    // 3. Сериализовать и отправить датаграммой.
-    let bytes =
-        serde_json::to_vec(packet).context("сериализация MediaPacket")?;
-
+    let bytes = serde_json::to_vec(&packet).context("сериализация MediaPacket")?;
     if let Err(e) = conn.send_datagram(bytes.into()) {
         warn!("send_datagram (media) к {peer_id}: {e}");
-        // Удаляем соединение из кэша — на следующем кадре переподключимся.
         let mut guard = media_conns.lock().await;
         guard.remove(&peer_id);
-        return Err(anyhow::anyhow!("send_datagram: {e}"));
+        return Err(anyhow!("send_datagram: {e}"));
     }
-
     Ok(())
 }
 
-/// Закрывает все кэшированные медиа-соединения и очищает кэш.
-///
-/// Вызывается при `LeaveVoice`, `Shutdown`, `Kicked`, `LeaveRoom`
-/// (если покидаем активную голосовую комнату).
-async fn close_all_media_conns(
-    media_conns: &Arc<Mutex<HashMap<EndpointId, Connection>>>,
-) {
+async fn close_all_media_conns(media_conns: &Arc<Mutex<HashMap<EndpointId, Connection>>>) {
     let mut guard = media_conns.lock().await;
-    for (_, conn) in guard.drain() {
+    for (_peer, conn) in guard.drain() {
         conn.close(0u32.into(), b"bye");
     }
 }
 
-// ---------------------------------------------------------------------------
-// Inbox-топик (заявки в друзья/на серверы)
-// ---------------------------------------------------------------------------
-
-/// Отправляет `WirePacket` в Inbox-топик указанного пира.
-///
-/// Подписывается на `inbox_topic_id(target_id)` с bootstrap = target_id,
-/// явно вызывает `join_peers`, ждёт ~800 мс (чтобы iroh-gossip успел
-/// установить соединение), выполняет `broadcast`, затем отпускает подписку.
-///
-/// Запускается через `tokio::spawn`, чтобы не блокировать основной цикл
-/// `select!`.
-async fn send_to_peer_inbox(
-    gossip: &Gossip,
-    target_id: &str,
-    packet: WirePacket,
-) {
+async fn send_to_peer_inbox(gossip: &Gossip, target_id: &str, packet: WirePacket) {
     let target = match target_id.trim().parse::<EndpointId>() {
         Ok(id) => id,
         Err(e) => {
-            warn!(
-                "send_to_peer_inbox: не удалось распарсить '{}': {e}",
-                target_id
-            );
+            warn!("send_to_peer_inbox: не удалось распарсить '{target_id}': {e}");
             return;
         }
     };
@@ -362,55 +429,24 @@ async fn send_to_peer_inbox(
     let topic = match gossip.subscribe(topic_id, vec![target]).await {
         Ok(t) => t,
         Err(e) => {
-            warn!(
-                "send_to_peer_inbox: subscribe inbox '{}': {e:#}",
-                target_id
-            );
+            warn!("send_to_peer_inbox: subscribe inbox '{target_id}': {e:#}");
             return;
         }
     };
 
     let (sender, _receiver) = topic.split();
-
-    if let Err(e) = sender.join_peers(vec![target]).await {
-        warn!(
-            "send_to_peer_inbox: join_peers '{}': {e:#}",
-            target_id
-        );
-    }
-
+    let _ = sender.join_peers(vec![target]).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
 
-    let bytes = match serde_json::to_vec(&packet) {
-        Ok(b) => b,
-        Err(e) => {
-            warn!("send_to_peer_inbox: сериализация: {e:#}");
-            return;
-        }
-    };
-
-    if let Err(e) = sender.broadcast(bytes.into()).await {
-        warn!(
-            "send_to_peer_inbox: broadcast в inbox '{}': {e:#}",
-            target_id
-        );
-    } else {
-        debug!(
-            "send_to_peer_inbox: пакет отправлен в inbox '{}'",
-            target_id
-        );
+    if let Ok(bytes) = serde_json::to_vec(&packet) {
+        let _ = sender.broadcast(bytes.into()).await;
     }
 
     tokio::time::sleep(Duration::from_millis(500)).await;
     drop(sender);
 }
 
-/// Фоновая задача: слушает персональный Inbox-топик (`inbox_topic_id`).
-async fn inbox_loop(
-    gossip: &Gossip,
-    local_id: EndpointId,
-    net_tx: NetworkEventTx,
-) {
+async fn inbox_loop(gossip: &Gossip, local_id: EndpointId, net_tx: NetworkEventTx) {
     let local_id_str = local_id.to_string();
     let topic_bytes = inbox_topic_id(&local_id_str);
     let topic_id = TopicId::from_bytes(topic_bytes);
@@ -424,106 +460,128 @@ async fn inbox_loop(
     };
 
     let (_sender, mut receiver) = topic.split();
-
     info!("inbox_loop запущен для {}", local_id_str);
 
     while let Some(event_res) = receiver.next().await {
         match event_res {
-            Ok(Event::Received(msg)) => {
-                match serde_json::from_slice::<WirePacket>(&msg.content) {
-                    Ok(WirePacket::JoinRequest {
-                        request_id,
+            Ok(Event::Received(msg)) => match serde_json::from_slice::<WirePacket>(&msg.content) {
+                Ok(WirePacket::JoinRequest {
+                    request_id,
+                    kind,
+                    from_id,
+                    from_nick,
+                    signature,
+                }) => {
+                    let Ok(from_parsed) = from_id.parse::<EndpointId>() else {
+                        continue;
+                    };
+                    let mut signed = Vec::new();
+                    signed.extend_from_slice(request_id.as_bytes());
+                    signed.extend_from_slice(from_id.as_bytes());
+                    signed.extend_from_slice(from_nick.as_bytes());
+                    if let Ok(kind_bytes) = serde_json::to_vec(&kind) {
+                        signed.extend_from_slice(&kind_bytes);
+                    }
+                    if !verify_packet(&from_parsed, &signed, &signature) {
+                        warn!("inbox_loop: неверная подпись JoinRequest от {from_id}");
+                        continue;
+                    }
+
+                    let req = PendingRequest {
+                        id: request_id,
                         kind,
                         from_id,
                         from_nick,
-                    }) => {
-                        let req = PendingRequest::new(
-                            request_id,
+                        received_at_ms: now_ms(),
+                    };
+                    if net_tx
+                        .send(NetworkEvent::JoinRequestReceived(req))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(WirePacket::JoinAccepted {
+                    kind,
+                    from_id,
+                    from_nick,
+                    epoch,
+                    encrypted_room_keys,
+                    signature,
+                    ..
+                }) => {
+                    let Ok(from_parsed) = from_id.parse::<EndpointId>() else {
+                        continue;
+                    };
+                    let mut signed = Vec::new();
+                    signed.extend_from_slice(from_id.as_bytes());
+                    signed.extend_from_slice(from_nick.as_bytes());
+                    signed.extend_from_slice(&epoch.to_le_bytes());
+                    if let Ok(kind_bytes) = serde_json::to_vec(&kind) {
+                        signed.extend_from_slice(&kind_bytes);
+                    }
+                    if let Some(ref er) = encrypted_room_keys {
+                        signed.extend_from_slice(er);
+                    }
+                    if !verify_packet(&from_parsed, &signed, &signature) {
+                        warn!("inbox_loop: неверная подпись JoinAccepted от {from_id}");
+                        continue;
+                    }
+
+                    if net_tx
+                        .send(NetworkEvent::JoinRequestAccepted {
                             kind,
                             from_id,
                             from_nick,
-                        );
-                        if net_tx
-                            .send(NetworkEvent::JoinRequestReceived(req))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-
-                    Ok(WirePacket::JoinAccepted {
-                        kind,
-                        from_id,
-                        from_nick,
-                        epoch,
-                        ..
-                    }) => {
-                        if net_tx
-                            .send(NetworkEvent::JoinRequestAccepted {
-                                kind,
-                                from_id,
-                                from_nick,
-                                epoch,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-
-                    Ok(WirePacket::JoinRejected {
-                        kind, from_id, ..
-                    }) => {
-                        if net_tx
-                            .send(NetworkEvent::JoinRequestRejected {
-                                kind,
-                                from_id,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-
-                    Ok(other) => {
-                        debug!("inbox_loop: проигнорирован пакет {:?}", other);
-                    }
-
-                    Err(e) => {
-                        warn!("inbox_loop: не удалось десериализовать: {e:#}");
+                            epoch,
+                            encrypted_room_keys,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
                 }
-            }
+                Ok(WirePacket::JoinRejected {
+                    kind,
+                    from_id,
+                    signature,
+                    ..
+                }) => {
+                    let Ok(from_parsed) = from_id.parse::<EndpointId>() else {
+                        continue;
+                    };
+                    let mut signed = Vec::new();
+                    signed.extend_from_slice(from_id.as_bytes());
+                    if let Ok(kind_bytes) = serde_json::to_vec(&kind) {
+                        signed.extend_from_slice(&kind_bytes);
+                    }
+                    if !verify_packet(&from_parsed, &signed, &signature) {
+                        warn!("inbox_loop: неверная подпись JoinRejected от {from_id}");
+                        continue;
+                    }
 
-            Ok(Event::Lagged) => {
-                warn!("inbox_loop: receiver отстал");
-            }
-
+                    if net_tx
+                        .send(NetworkEvent::JoinRequestRejected { kind, from_id })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Lagged) => warn!("inbox_loop: receiver отстал"),
             Ok(_) => {}
-
             Err(e) => {
                 error!("inbox_loop: ошибка GossipReceiver: {e:#}");
                 break;
             }
         }
     }
-
-    info!("inbox_loop завершён для {}", local_id_str);
 }
 
-// ---------------------------------------------------------------------------
-// Точка входа
-// ---------------------------------------------------------------------------
-
-/// Точка входа сетевого слоя.
-///
-/// `secret_key` — 32 байта из `Storage::get_or_init_secret_key`.
-/// `audio_handle` — опциональный хэндл аудио-движка (для воспроизведения
-/// входящих голосовых кадров). `voice_rx` — канал, из которого приходят
-/// готовые голосовые кадры от `cpal` (20 мс, 640 байт).
 pub async fn run_network(
     secret_key: [u8; 32],
     mut ui_rx: UiCommandRx,
@@ -532,8 +590,7 @@ pub async fn run_network(
     voice_rx: mpsc::Receiver<Vec<u8>>,
 ) {
     if let Err(e) =
-        run_network_inner(secret_key, &mut ui_rx, &net_tx, audio_handle, voice_rx)
-            .await
+        run_network_inner(secret_key, &mut ui_rx, &net_tx, audio_handle, voice_rx).await
     {
         error!("сетевой слой упал: {e:#}");
         let _ = net_tx
@@ -571,31 +628,27 @@ async fn run_network_inner(
         .address_lookup()
         .context("endpoint.address_lookup()")?
         .add(mdns.clone());
-    info!("mDNS address lookup добавлен");
 
     let local_id = endpoint.id();
     info!("локальный EndpointId: {local_id}");
 
-    match tokio::time::timeout(Duration::from_secs(15), endpoint.online()).await {
-        Ok(_) => info!("endpoint.online() завершён — адреса опубликованы"),
-        Err(_) => warn!("endpoint.online() не завершился за 15с — продолжаем"),
-    }
+    let _ = tokio::time::timeout(Duration::from_secs(15), endpoint.online()).await;
 
     let gossip = Gossip::builder().spawn(endpoint.clone());
 
-    // --- Общее состояние голоса и медиа-соединений --------------------------
-    let active_voice_room: Arc<Mutex<Option<String>>> =
-        Arc::new(Mutex::new(None));
+    let active_voice_room: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let media_conns: Arc<Mutex<HashMap<EndpointId, Connection>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let room_keys: Arc<Mutex<HashMap<String, RoomCrypto>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
-    // --- Медиа-протокол (голос, будущий экран) ------------------------------
     let media_protocol = MediaProtocol {
         audio_handle: audio_handle.clone(),
         active_voice_room: active_voice_room.clone(),
+        room_keys: room_keys.clone(),
     };
 
-    let router = Router::builder(endpoint.clone())
+    let _router = Router::builder(endpoint.clone())
         .accept(ALPN, gossip.clone())
         .accept(MEDIA_ALPN, media_protocol)
         .spawn();
@@ -607,7 +660,6 @@ async fn run_network_inner(
         .await
         .ok();
 
-    // --- Персональный Inbox: слушаем заявки и ответы ------------------------
     let inbox_gossip = gossip.clone();
     let inbox_net_tx = net_tx.clone();
     tokio::spawn(async move {
@@ -615,13 +667,7 @@ async fn run_network_inner(
     });
 
     let (internal_tx, mut internal_rx) = mpsc::channel::<InternalEvent>(32);
-
     let mut rooms: HashMap<String, ActiveRoom> = HashMap::new();
-    let mut reconnect_interval = tokio::time::interval(Duration::from_secs(10));
-    reconnect_interval
-        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    // Канал голосовых кадров от cpal.
     let mut voice_rx = voice_rx;
 
     loop {
@@ -635,20 +681,23 @@ async fn run_network_inner(
                         epoch,
                         banned_peers,
                         history,
+                        room_keys: keys_opt,
                     } => {
                         if let Some(room) = rooms.remove(&server_name) {
                             room.leave().await;
                         }
-
                         match create_room(
                             &gossip,
+                            &room_keys,
                             &server_name,
                             &nickname,
                             &owner_id,
                             epoch,
                             banned_peers,
                             history,
+                            keys_opt,
                             local_id,
+                            secret_key,
                             internal_tx.clone(),
                             net_tx,
                         )
@@ -665,15 +714,11 @@ async fn run_network_inner(
                                     .ok();
                             }
                             Err(e) => {
-                                error!(
-                                    "не удалось создать комнату '{server_name}': {e:#}"
-                                );
+                                error!("не удалось создать комнату '{server_name}': {e:#}");
                                 let _ = net_tx
                                     .send(NetworkEvent::Error {
                                         server_name: Some(server_name),
-                                        message: format!(
-                                            "не удалось создать комнату: {e:#}"
-                                        ),
+                                        message: format!("не удалось создать комнату: {e:#}"),
                                     })
                                     .await;
                             }
@@ -688,13 +733,14 @@ async fn run_network_inner(
                         epoch,
                         banned_peers,
                         history,
+                        room_keys: keys_opt,
                     } => {
                         if let Some(room) = rooms.remove(&server_name) {
                             room.leave().await;
                         }
-
                         match join_room(
                             &gossip,
+                            &room_keys,
                             &server_name,
                             &short_codes,
                             &nickname,
@@ -702,7 +748,9 @@ async fn run_network_inner(
                             epoch,
                             banned_peers,
                             history,
+                            keys_opt,
                             local_id,
+                            secret_key,
                             internal_tx.clone(),
                             net_tx,
                         )
@@ -719,15 +767,11 @@ async fn run_network_inner(
                                     .ok();
                             }
                             Err(e) => {
-                                error!(
-                                    "не удалось войти в комнату '{server_name}': {e:#}"
-                                );
+                                error!("не удалось войти в комнату '{server_name}': {e:#}");
                                 let _ = net_tx
                                     .send(NetworkEvent::Error {
                                         server_name: Some(server_name),
-                                        message: format!(
-                                            "не удалось войти в комнату: {e:#}"
-                                        ),
+                                        message: format!("не удалось войти в комнату: {e:#}"),
                                     })
                                     .await;
                             }
@@ -735,47 +779,39 @@ async fn run_network_inner(
                     }
 
                     UiCommand::LeaveRoom { server_name } => {
-                        // Если покидаем комнату, в голосе которой сидим —
-                        // выключаем микрофон и рвём все медиа-соединения.
                         {
                             let mut guard = active_voice_room.lock().await;
                             if guard.as_deref() == Some(server_name.as_str()) {
                                 *guard = None;
-                                if let Some(handle) = &audio_handle {
-                                    handle.flags().set_in_voice(false);
+                                if let Some(room) = rooms.get(&server_name) {
+                                    let _ = room
+                                        .broadcast_voice_state(&local_id.to_string(), false)
+                                        .await;
                                 }
                                 close_all_media_conns(&media_conns).await;
                             }
                         }
-
                         if let Some(room) = rooms.remove(&server_name) {
                             room.leave().await;
-                            net_tx
-                                .send(NetworkEvent::RoomLeft { server_name })
-                                .await
-                                .ok();
-                        } else {
-                            net_tx
-                                .send(NetworkEvent::Status(format!(
-                                    "комната '{server_name}' не активна"
-                                )))
-                                .await
-                                .ok();
                         }
+                        {
+                            let mut map = room_keys.lock().await;
+                            map.remove(&server_name);
+                        }
+                        net_tx
+                            .send(NetworkEvent::RoomLeft { server_name })
+                            .await
+                            .ok();
                     }
 
                     UiCommand::SendMessage { server_name, message } => {
                         if let Some(room) = rooms.get(&server_name) {
                             if let Err(e) = room.broadcast_chat(&message).await {
-                                warn!(
-                                    "ошибка отправки в '{server_name}': {e:#}"
-                                );
+                                warn!("ошибка отправки в '{server_name}': {e:#}");
                                 let _ = net_tx
                                     .send(NetworkEvent::Error {
                                         server_name: Some(server_name),
-                                        message: format!(
-                                            "ошибка отправки: {e:#}"
-                                        ),
+                                        message: format!("ошибка отправки: {e:#}"),
                                     })
                                     .await;
                             }
@@ -789,13 +825,18 @@ async fn run_network_inner(
                         }
                     }
 
-                    UiCommand::KickPeer { server_name, target_id } => {
+                    UiCommand::KickPeer {
+                        server_name,
+                        target_id,
+                    } => {
                         handle_kick_peer(
                             &mut rooms,
                             &gossip,
+                            &room_keys,
                             &server_name,
                             &target_id,
                             &local_id,
+                            secret_key,
                             internal_tx.clone(),
                             net_tx,
                         )
@@ -805,22 +846,17 @@ async fn run_network_inner(
                     UiCommand::UpdateNickname { nickname } => {
                         let local_id_str = local_id.to_string();
                         for (server_name, room) in rooms.iter() {
-                            {
+                            let is_host = {
                                 let mut st = room.state.lock().await;
                                 st.nickname = nickname.clone();
-                            }
-                            if let Err(e) =
-                                room.broadcast_hello(&local_id_str, &nickname).await
-                            {
-                                warn!(
-                                    "не удалось разослать Hello для '{server_name}': {e:#}"
-                                );
+                                st.owner_id == local_id_str
+                            };
+                            if let Err(e) = room.broadcast_hello(&nickname, is_host).await {
+                                warn!("не удалось разослать Hello для '{server_name}': {e:#}");
                             }
                         }
                         net_tx
-                            .send(NetworkEvent::Status(format!(
-                                "ник обновлён: {nickname}"
-                            )))
+                            .send(NetworkEvent::Status(format!("ник обновлён: {nickname}")))
                             .await
                             .ok();
                     }
@@ -832,16 +868,24 @@ async fn run_network_inner(
                     } => {
                         let request_id = new_id();
                         let from_id = local_id.to_string();
+                        let mut signed = Vec::new();
+                        signed.extend_from_slice(request_id.as_bytes());
+                        signed.extend_from_slice(from_id.as_bytes());
+                        signed.extend_from_slice(from_nick.as_bytes());
+                        if let Ok(kind_bytes) = serde_json::to_vec(&kind) {
+                            signed.extend_from_slice(&kind_bytes);
+                        }
+                        let signature = sign_packet(&secret_key, &signed);
                         let packet = WirePacket::JoinRequest {
                             request_id,
                             kind,
                             from_id,
                             from_nick,
+                            signature,
                         };
                         let gossip_clone = gossip.clone();
                         tokio::spawn(async move {
-                            send_to_peer_inbox(&gossip_clone, &target_id, packet)
-                                .await;
+                            send_to_peer_inbox(&gossip_clone, &target_id, packet).await;
                         });
                     }
 
@@ -852,60 +896,105 @@ async fn run_network_inner(
                         accept,
                         from_nick,
                         epoch,
+                        room_keys: keys_opt,
                     } => {
                         let from_id = local_id.to_string();
                         let packet = if accept {
+                            let encrypted_room_keys = match &kind {
+                                RequestKind::Server { server_name } => {
+                                    let keys = keys_opt.ok_or_else(|| {
+                                        anyhow!(
+                                            "RespondToRequest: нет room_keys для сервера '{server_name}'"
+                                        )
+                                    })?;
+                                    let mut combined = Vec::with_capacity(64);
+                                    combined.extend_from_slice(keys.inner_key());
+                                    combined.extend_from_slice(keys.outer_key());
+
+                                    let target_parsed: EndpointId =
+                                        target_id.parse().context("парсинг target_id")?;
+                                    let shared =
+                                        derive_dm_shared_secret(&secret_key, &target_parsed)
+                                            .context("derive_dm_shared_secret")?;
+                                    let dm_inner: [u8; 32] =
+                                        blake3::derive_key(B3_DM_INNER, &shared);
+                                    let dm_outer: [u8; 32] =
+                                        blake3::derive_key(B3_DM_OUTER, &shared);
+
+                                    Some(
+                                        double_encrypt(&combined, &dm_inner, &dm_outer)
+                                            .context("double_encrypt (room_keys)")?,
+                                    )
+                                }
+                                RequestKind::Friend => None,
+                            };
+
+                            let mut signed = Vec::new();
+                            signed.extend_from_slice(from_id.as_bytes());
+                            signed.extend_from_slice(from_nick.as_bytes());
+                            signed.extend_from_slice(&epoch.to_le_bytes());
+                            if let Ok(kind_bytes) = serde_json::to_vec(&kind) {
+                                signed.extend_from_slice(&kind_bytes);
+                            }
+                            if let Some(ref er) = encrypted_room_keys {
+                                signed.extend_from_slice(er);
+                            }
+                            let signature = sign_packet(&secret_key, &signed);
+
                             WirePacket::JoinAccepted {
                                 request_id,
                                 kind,
                                 from_id,
                                 from_nick,
                                 epoch,
+                                encrypted_room_keys,
+                                signature,
                             }
                         } else {
+                            let mut signed = Vec::new();
+                            signed.extend_from_slice(from_id.as_bytes());
+                            if let Ok(kind_bytes) = serde_json::to_vec(&kind) {
+                                signed.extend_from_slice(&kind_bytes);
+                            }
+                            let signature = sign_packet(&secret_key, &signed);
                             WirePacket::JoinRejected {
                                 request_id,
                                 kind,
                                 from_id,
+                                signature,
                             }
                         };
+
                         let gossip_clone = gossip.clone();
                         tokio::spawn(async move {
-                            send_to_peer_inbox(&gossip_clone, &target_id, packet)
-                                .await;
+                            send_to_peer_inbox(&gossip_clone, &target_id, packet).await;
                         });
                     }
-
                     UiCommand::JoinVoice { server_name } => {
+                        let prev = {
+                            let mut guard = active_voice_room.lock().await;
+                            let prev = guard.clone();
+                            *guard = Some(server_name.clone());
+                            prev
+                        };
+                        if let Some(prev_room) = prev {
+                            if prev_room != server_name {
+                                if let Some(r) = rooms.get(&prev_room) {
+                                    let _ = r
+                                        .broadcast_voice_state(&local_id.to_string(), false)
+                                        .await;
+                                }
+                                close_all_media_conns(&media_conns).await;
+                            }
+                        }
+
                         if let Some(room) = rooms.get(&server_name) {
-                            if let Some(handle) = &audio_handle {
-                                handle.flags().set_in_voice(true);
-                            }
-                            if let Err(e) = room
-                                .broadcast_voice_state(
-                                    &local_id.to_string(),
-                                    true,
-                                )
-                                .await
-                            {
-                                warn!(
-                                    "не удалось разослать VoiceState(true): {e:#}"
-                                );
-                            }
-                            {
-                                let mut guard = active_voice_room.lock().await;
-                                *guard = Some(server_name);
-                            }
-                            net_tx
-                                .send(NetworkEvent::Status(
-                                    "голосовой чат активен".into(),
-                                ))
-                                .await
-                                .ok();
-                        } else {
+                            let _ = room
+                                .broadcast_voice_state(&local_id.to_string(), true)
+                                .await;
                             net_tx
                                 .send(NetworkEvent::Status(format!(
-                                    "комната '{server_name}' не активна — нельзя войти в голос"
+                                    "голосовой чат '{server_name}': включён"
                                 )))
                                 .await
                                 .ok();
@@ -913,179 +1002,153 @@ async fn run_network_inner(
                     }
 
                     UiCommand::LeaveVoice { server_name } => {
-                        if let Some(handle) = &audio_handle {
-                            handle.flags().set_in_voice(false);
-                        }
-                        if let Some(room) = rooms.get(&server_name) {
-                            if let Err(e) = room
-                                .broadcast_voice_state(
-                                    &local_id.to_string(),
-                                    false,
-                                )
-                                .await
-                            {
-                                warn!(
-                                    "не удалось разослать VoiceState(false): {e:#}"
-                                );
-                            }
-                        }
                         {
                             let mut guard = active_voice_room.lock().await;
                             if guard.as_deref() == Some(server_name.as_str()) {
                                 *guard = None;
                             }
                         }
+                        if let Some(room) = rooms.get(&server_name) {
+                            let _ = room
+                                .broadcast_voice_state(&local_id.to_string(), false)
+                                .await;
+                        }
                         close_all_media_conns(&media_conns).await;
                         net_tx
-                            .send(NetworkEvent::Status(
-                                "голосовой чат выключен".into(),
-                            ))
+                            .send(NetworkEvent::Status(format!(
+                                "голосовой чат '{server_name}': выключен"
+                            )))
                             .await
                             .ok();
                     }
 
                     UiCommand::Shutdown => {
-                        info!("получен Shutdown");
-                        if let Some(handle) = &audio_handle {
-                            handle.flags().set_in_voice(false);
-                        }
-                        {
-                            let mut guard = active_voice_room.lock().await;
-                            *guard = None;
-                        }
-                        close_all_media_conns(&media_conns).await;
-
+                        info!("Shutdown: закрываем все комнаты и endpoint");
                         for (_, room) in rooms.drain() {
                             room.leave().await;
                         }
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            router.shutdown(),
-                        )
-                        .await;
-                        net_tx.send(NetworkEvent::Disconnected).await.ok();
+                        close_all_media_conns(&media_conns).await;
                         break;
                     }
                 }
             }
 
-            Some(ev) = internal_rx.recv() => {
-                match ev {
-                    InternalEvent::Resubscribe { server_name, new_epoch } => {
-                        if let Err(e) = resubscribe_room(
-                            &mut rooms,
+            Some(evt) = internal_rx.recv() => {
+                match evt {
+                    InternalEvent::Resubscribe {
+                        server_name,
+                        new_epoch,
+                    } => {
+                        let Some(old_room) = rooms.remove(&server_name) else {
+                            continue;
+                        };
+                        let (
+                            nickname,
+                            owner_id,
+                            epoch,
+                            banned,
+                            history,
+                            known,
+                            crypto,
+                            is_dm,
+                            topic_id,
+                        ) = {
+                            let st = old_room.state.lock().await;
+                            (
+                                st.nickname.clone(),
+                                st.owner_id.clone(),
+                                st.epoch.max(new_epoch),
+                                st.banned_peers.clone(),
+                                st.history.clone(),
+                                st.known_peers.clone(),
+                                st.crypto.clone(),
+                                old_room.is_dm,
+                                old_room.topic_id,
+                            )
+                        };
+                        old_room.leave().await;
+                        if let Ok(new_room) = spawn_room(
                             &gossip,
+                            &room_keys,
                             &server_name,
-                            new_epoch,
+                            &nickname,
+                            &owner_id,
+                            epoch,
+                            banned,
+                            history,
+                            known,
+                            crypto,
+                            topic_id,
+                            local_id,
+                            secret_key,
                             internal_tx.clone(),
                             net_tx,
+                            is_dm,
                         )
                         .await
                         {
-                            error!(
-                                "не удалось переподписаться на '{server_name}': {e:#}"
-                            );
+                            let is_host = owner_id == local_id.to_string();
+                            let _ = new_room.broadcast_hello(&nickname, is_host).await;
+                            rooms.insert(server_name, new_room);
                         }
                     }
                     InternalEvent::Kicked { server_name } => {
-                        {
-                            let mut guard = active_voice_room.lock().await;
-                            if guard.as_deref() == Some(server_name.as_str()) {
-                                *guard = None;
-                                if let Some(handle) = &audio_handle {
-                                    handle.flags().set_in_voice(false);
-                                }
-                                close_all_media_conns(&media_conns).await;
-                            }
-                        }
                         if let Some(room) = rooms.remove(&server_name) {
                             room.leave().await;
                         }
-                        net_tx
-                            .send(NetworkEvent::Kicked { server_name })
-                            .await
-                            .ok();
-                    }
-                }
-            }
-
-            _ = reconnect_interval.tick() => {
-                for (server_name, room) in rooms.iter() {
-                    let peers_to_join: Vec<EndpointId> = {
-                        let st = room.state.lock().await;
-                        st.known_peers
-                            .iter()
-                            .filter(|p| {
-                                !st.online_peers.contains(p)
-                                    && !st.banned_peers.contains(p)
-                            })
-                            .filter_map(|p| p.parse::<EndpointId>().ok())
-                            .collect()
-                    };
-
-                    if !peers_to_join.is_empty() {
-                        debug!(
-                            "автореконнект '{server_name}': join_peers для {} пиров",
-                            peers_to_join.len()
-                        );
-                        if let Err(e) =
-                            room.sender.join_peers(peers_to_join).await
-                        {
-                            warn!(
-                                "join_peers для '{server_name}' завершился с ошибкой: {e:#}"
-                            );
-                        }
+                        let _ = net_tx.send(NetworkEvent::Kicked { server_name }).await;
                     }
                 }
             }
 
             Some(pcm16) = voice_rx.recv() => {
-                // Кадр от cpal пришёл. Если мы в голосе какой-то комнаты —
-                // рассылаем его каждому онлайн-пиру этой комнаты через
-                // отдельный медиа-протокол (с кэшем соединений).
-                let room_name_opt: Option<String> = {
+                let active_room = {
                     let guard = active_voice_room.lock().await;
                     guard.clone()
                 };
+                let Some(room_name) = active_room else {
+                    continue;
+                };
+                let Some(room) = rooms.get(&room_name) else {
+                    continue;
+                };
+                let (peers, inner, outer) = {
+                    let st = room.state.lock().await;
+                    let peers: Vec<EndpointId> = st
+                        .online_peers
+                        .iter()
+                        .filter_map(|s| s.parse::<EndpointId>().ok())
+                        .filter(|id| id != &local_id)
+                        .collect();
+                    let (Some(i), Some(o)) = (st.crypto.inner(), st.crypto.outer()) else {
+                        continue;
+                    };
+                    (peers, *i, *o)
+                };
 
-                if let Some(room_name) = room_name_opt {
-                    if let Some(room) = rooms.get(&room_name) {
-                        let online_peers: Vec<String> = {
-                            let st = room.state.lock().await;
-                            st.online_peers.clone()
-                        };
+                if peers.is_empty() {
+                    trace!("voice_rx: нет онлайн-пиров в '{room_name}'");
+                    continue;
+                }
 
-                        let local_id_str = local_id.to_string();
-                        for peer_id_str in online_peers {
-                            if peer_id_str == local_id_str {
-                                continue;
-                            }
-                            if let Ok(peer_endpoint_id) =
-                                peer_id_str.parse::<EndpointId>()
-                            {
-                                let endpoint_clone = endpoint.clone();
-                                let media_conns_clone = media_conns.clone();
-                                let room_name_clone = room_name.clone();
-                                let pcm16_clone = pcm16.clone();
-                                tokio::spawn(async move {
-                                    let packet = MediaPacket::VoiceFrame {
-                                        room_name: room_name_clone,
-                                        pcm16: pcm16_clone,
-                                    };
-                                    if let Err(e) = send_media_packet(
-                                        &endpoint_clone,
-                                        &media_conns_clone,
-                                        peer_endpoint_id,
-                                        &packet,
-                                    )
-                                    .await
-                                    {
-                                        debug!("send_media_packet: {e:#}");
-                                    }
-                                });
-                            }
-                        }
-                    }
+                let payload = InnerMediaPayload::VoiceFrame {
+                    room_name: room_name.clone(),
+                    pcm16,
+                };
+
+                for peer in peers {
+                    let _ = send_media_packet(
+                        &endpoint,
+                        &media_conns,
+                        peer,
+                        &room_name,
+                        payload.clone(),
+                        local_id,
+                        &inner,
+                        &outer,
+                        &secret_key,
+                    )
+                    .await;
                 }
             }
         }
@@ -1093,224 +1156,82 @@ async fn run_network_inner(
 
     Ok(())
 }
-
-async fn handle_kick_peer(
-    rooms: &mut HashMap<String, ActiveRoom>,
-    gossip: &Gossip,
+fn compute_crypto(
     server_name: &str,
-    target_id: &str,
-    local_id: &EndpointId,
-    internal_tx: mpsc::Sender<InternalEvent>,
-    net_tx: &NetworkEventTx,
-) {
-    let new_epoch;
-    let sys_msg;
-
-    {
-        let Some(room) = rooms.get(server_name) else {
-            net_tx
-                .send(NetworkEvent::Status(format!(
-                    "комната '{server_name}' не активна — кик невозможен"
-                )))
-                .await
-                .ok();
-            return;
-        };
-
-        let (current_epoch, owner_id, target_name) = {
-            let st = room.state.lock().await;
-            let target_name = st
-                .peer_names
-                .get(target_id)
-                .cloned()
-                .unwrap_or_else(|| short_id_string(target_id));
-            (st.epoch, st.owner_id.clone(), target_name)
-        };
-
-        if owner_id != local_id.to_string() {
-            net_tx
-                .send(NetworkEvent::Status(
-                    "только владелец сервера может кикать участников".into(),
-                ))
-                .await
-                .ok();
-            return;
-        }
-
-        new_epoch = current_epoch + 1;
-
-        if let Err(e) =
-            room.broadcast_kick(target_id, new_epoch, &owner_id).await
-        {
-            warn!("не удалось разослать KickPeer: {e:#}");
-            let _ = net_tx
-                .send(NetworkEvent::Error {
-                    server_name: Some(server_name.to_string()),
-                    message: format!("не удалось разослать KickPeer: {e:#}"),
-                })
-                .await;
-            return;
-        }
-
-        sys_msg = ChatMessage::system(format!(
-            "{} был выгнан с сервера",
-            target_name
-        ));
-
-        {
-            let mut st = room.state.lock().await;
-            st.add_banned(target_id);
-            st.epoch = new_epoch;
-            st.history.push(sys_msg.clone());
-        }
-    }
-
-    let _ = net_tx
-        .send(NetworkEvent::MessageReceived {
-            server_name: server_name.to_string(),
-            message: sys_msg,
-        })
-        .await;
-
-    if let Err(e) = resubscribe_room(
-        rooms,
-        gossip,
-        server_name,
-        new_epoch,
-        internal_tx,
-        net_tx,
-    )
-    .await
-    {
-        error!("не удалось переподписаться после кика: {e:#}");
+    keys_opt: Option<RoomCryptoKeys>,
+    secret_key: [u8; 32],
+    local_id: EndpointId,
+) -> Result<(RoomCrypto, TopicId)> {
+    if server_name.starts_with("dm:") {
+        let local_str = local_id.to_string();
+        let peer_id = parse_dm_peer(server_name, &local_str)
+            .ok_or_else(|| anyhow!("не удалось определить DM-пира из '{server_name}'"))?;
+        let shared = derive_dm_shared_secret(&secret_key, &peer_id)
+            .with_context(|| format!("derive_dm_shared_secret для '{server_name}'"))?;
+        let inner: [u8; 32] = blake3::derive_key(B3_DM_INNER, &shared);
+        let outer: [u8; 32] = blake3::derive_key(B3_DM_OUTER, &shared);
+        let topic_id = topic_id_from_server_name(server_name, 0);
+        Ok((RoomCrypto::Dm { inner, outer }, topic_id))
     } else {
-        net_tx
-            .send(NetworkEvent::EpochUpdated {
-                server_name: server_name.to_string(),
-                epoch: new_epoch,
-            })
-            .await
-            .ok();
+        let keys = keys_opt
+            .ok_or_else(|| anyhow!("нет RoomCryptoKeys для сервера '{server_name}'"))?;
+        let topic_id = keys.secret_topic_id();
+        Ok((RoomCrypto::Server(keys), topic_id))
     }
 }
 
-async fn resubscribe_room(
-    rooms: &mut HashMap<String, ActiveRoom>,
-    gossip: &Gossip,
-    server_name: &str,
-    new_epoch: u64,
-    internal_tx: mpsc::Sender<InternalEvent>,
-    net_tx: &NetworkEventTx,
-) -> Result<()> {
-    let old_room = rooms.remove(server_name).ok_or_else(|| {
-        anyhow::anyhow!("комната '{server_name}' не найдена для переподписки")
-    })?;
-
-    let local_id = old_room.local_id;
-
-    let (owner_id, banned_peers, history, bootstrap, nickname) = {
-        let st = old_room.state.lock().await;
-        let bootstrap: Vec<EndpointId> = st
-            .known_peers
-            .iter()
-            .filter(|p| !st.banned_peers.contains(p))
-            .filter_map(|p| p.parse::<EndpointId>().ok())
-            .collect();
-        (
-            st.owner_id.clone(),
-            st.banned_peers.clone(),
-            st.history.clone(),
-            bootstrap,
-            st.nickname.clone(),
-        )
-    };
-
-    old_room.leave().await;
-
-    let topic_bytes = topic_id_from_server_name(server_name, new_epoch);
-    let topic_id = TopicId::from_bytes(topic_bytes);
-
-    let topic = gossip
-        .subscribe(topic_id, bootstrap.clone())
-        .await
-        .context("Gossip::subscribe (resubscribe)")?;
-
-    let (sender, receiver) = topic.split();
-
-    if !bootstrap.is_empty() {
-        if let Err(e) = sender.join_peers(bootstrap).await {
-            warn!("join_peers при переподписке: {e:#}");
-        }
+fn parse_dm_peer(server_name: &str, local_id: &str) -> Option<EndpointId> {
+    let mut parts = server_name.splitn(3, ':');
+    if parts.next()? != "dm" {
+        return None;
     }
-
-    let hello = WirePacket::Hello {
-        sender_id: local_id.to_string(),
-        nickname: nickname.clone(),
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let other = if a == local_id {
+        b
+    } else if b == local_id {
+        a
+    } else {
+        return None;
     };
-    if let Ok(bytes) = serde_json::to_vec(&hello) {
-        let _ = sender.broadcast(bytes.into()).await;
-    }
-
-    let state = Arc::new(Mutex::new(RoomState::new(
-        owner_id,
-        new_epoch,
-        banned_peers,
-        history,
-        nickname,
-    )));
-
-    let recv_task = tokio::spawn(receive_loop(
-        receiver,
-        sender.clone(),
-        state.clone(),
-        net_tx.clone(),
-        internal_tx,
-        server_name.to_string(),
-        local_id,
-    ));
-
-    let new_room = ActiveRoom {
-        sender,
-        recv_task,
-        state,
-        server_name: server_name.to_string(),
-        topic_id,
-        local_id,
-    };
-
-    rooms.insert(server_name.to_string(), new_room);
-    Ok(())
+    other.parse().ok()
 }
 
-async fn create_room(
+#[allow(clippy::too_many_arguments)]
+async fn spawn_room(
     gossip: &Gossip,
+    room_keys: &Arc<Mutex<HashMap<String, RoomCrypto>>>,
     server_name: &str,
     nickname: &str,
     owner_id: &str,
     epoch: u64,
     banned_peers: Vec<String>,
     history: Vec<ChatMessage>,
+    known_peers: Vec<String>,
+    crypto: RoomCrypto,
+    topic_id: TopicId,
     local_id: EndpointId,
+    secret_key: [u8; 32],
     internal_tx: mpsc::Sender<InternalEvent>,
     net_tx: &NetworkEventTx,
+    is_dm: bool,
 ) -> Result<ActiveRoom> {
-    let topic_bytes = topic_id_from_server_name(server_name, epoch);
-    let topic_id = TopicId::from_bytes(topic_bytes);
+    {
+        let mut map = room_keys.lock().await;
+        map.insert(server_name.to_string(), crypto.clone());
+    }
+
+    let bootstrap_peers: Vec<EndpointId> = known_peers
+        .iter()
+        .filter_map(|s| s.parse::<EndpointId>().ok())
+        .filter(|id| id != &local_id)
+        .collect();
 
     let topic = gossip
-        .subscribe(topic_id, Vec::new())
+        .subscribe(topic_id, bootstrap_peers)
         .await
-        .context("Gossip::subscribe (create_room)")?;
-
+        .with_context(|| format!("gossip.subscribe('{server_name}')"))?;
     let (sender, receiver) = topic.split();
-
-    let hello = WirePacket::Hello {
-        sender_id: local_id.to_string(),
-        nickname: nickname.to_string(),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&hello) {
-        let _ = sender.broadcast(bytes.into()).await;
-    }
 
     let state = Arc::new(Mutex::new(RoomState::new(
         owner_id.to_string(),
@@ -1318,30 +1239,100 @@ async fn create_room(
         banned_peers,
         history,
         nickname.to_string(),
+        crypto,
     )));
 
-    let recv_task = tokio::spawn(receive_loop(
-        receiver,
-        sender.clone(),
-        state.clone(),
-        net_tx.clone(),
-        internal_tx,
-        server_name.to_string(),
-        local_id,
-    ));
+    {
+        let mut st = state.lock().await;
+        for p in &known_peers {
+            st.add_known(p);
+        }
+        st.add_known(&local_id.to_string());
+    }
+
+    let local_id_str = local_id.to_string();
+    let server_name_owned = server_name.to_string();
+
+    let recv_task = tokio::spawn({
+        let state = state.clone();
+        let server_name_cl = server_name_owned.clone();
+        let internal_tx = internal_tx.clone();
+        let net_tx = net_tx.clone();
+        async move {
+            receive_loop(
+                receiver,
+                state,
+                server_name_cl,
+                local_id_str,
+                internal_tx,
+                net_tx,
+            )
+            .await;
+        }
+    });
 
     Ok(ActiveRoom {
         sender,
         recv_task,
         state,
-        server_name: server_name.to_string(),
+        server_name: server_name_owned,
         topic_id,
         local_id,
+        secret_key,
+        is_dm,
     })
 }
+#[allow(clippy::too_many_arguments)]
+async fn create_room(
+    gossip: &Gossip,
+    room_keys: &Arc<Mutex<HashMap<String, RoomCrypto>>>,
+    server_name: &str,
+    nickname: &str,
+    owner_id: &str,
+    epoch: u64,
+    banned_peers: Vec<String>,
+    history: Vec<ChatMessage>,
+    keys_opt: Option<RoomCryptoKeys>,
+    local_id: EndpointId,
+    secret_key: [u8; 32],
+    internal_tx: mpsc::Sender<InternalEvent>,
+    net_tx: &NetworkEventTx,
+) -> Result<ActiveRoom> {
+    let is_dm = server_name.starts_with("dm:");
+    let (crypto, topic_id) = compute_crypto(server_name, keys_opt, secret_key, local_id)?;
 
+    let room = spawn_room(
+        gossip,
+        room_keys,
+        server_name,
+        nickname,
+        owner_id,
+        epoch,
+        banned_peers,
+        history,
+        Vec::new(),
+        crypto,
+        topic_id,
+        local_id,
+        secret_key,
+        internal_tx,
+        net_tx,
+        is_dm,
+    )
+    .await?;
+
+    let is_host = owner_id == local_id.to_string();
+    if let Err(e) = room.broadcast_hello(nickname, is_host).await {
+        warn!("create_room('{server_name}'): broadcast_hello: {e:#}");
+    }
+
+    Ok(room)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn join_room(
     gossip: &Gossip,
+    room_keys: &Arc<Mutex<HashMap<String, RoomCrypto>>>,
     server_name: &str,
     short_codes: &[String],
     nickname: &str,
@@ -1349,522 +1340,382 @@ async fn join_room(
     epoch: u64,
     banned_peers: Vec<String>,
     history: Vec<ChatMessage>,
+    keys_opt: Option<RoomCryptoKeys>,
     local_id: EndpointId,
+    secret_key: [u8; 32],
     internal_tx: mpsc::Sender<InternalEvent>,
     net_tx: &NetworkEventTx,
 ) -> Result<ActiveRoom> {
-    let topic_bytes = topic_id_from_server_name(server_name, epoch);
-    let topic_id = TopicId::from_bytes(topic_bytes);
+    let is_dm = server_name.starts_with("dm:");
+    let (crypto, topic_id) = compute_crypto(server_name, keys_opt, secret_key, local_id)?;
 
-    let bootstrap: Vec<EndpointId> = short_codes
-        .iter()
-        .filter_map(|s| {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            match trimmed.parse::<EndpointId>() {
-                Ok(id) => Some(id),
-                Err(e) => {
-                    warn!(
-                        "не удалось распарсить EndpointId '{}': {e}",
-                        trimmed
-                    );
-                    None
-                }
-            }
-        })
-        .filter(|id| *id != local_id)
-        .collect();
-
-    let topic = gossip
-        .subscribe(topic_id, bootstrap.clone())
-        .await
-        .context("Gossip::subscribe (join_room)")?;
-
-    let (sender, receiver) = topic.split();
-
-    if !bootstrap.is_empty() {
-        if let Err(e) = sender.join_peers(bootstrap).await {
-            warn!("join_peers при входе: {e:#}");
-        }
-    }
-
-    let hello = WirePacket::Hello {
-        sender_id: local_id.to_string(),
-        nickname: nickname.to_string(),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&hello) {
-        let _ = sender.broadcast(bytes.into()).await;
-    }
-
-    let state = Arc::new(Mutex::new(RoomState::new(
-        owner_id.to_string(),
+    let room = spawn_room(
+        gossip,
+        room_keys,
+        server_name,
+        nickname,
+        owner_id,
         epoch,
         banned_peers,
         history,
-        nickname.to_string(),
-    )));
-
-    let recv_task = tokio::spawn(receive_loop(
-        receiver,
-        sender.clone(),
-        state.clone(),
-        net_tx.clone(),
-        internal_tx,
-        server_name.to_string(),
-        local_id,
-    ));
-
-    Ok(ActiveRoom {
-        sender,
-        recv_task,
-        state,
-        server_name: server_name.to_string(),
+        short_codes.to_vec(),
+        crypto,
         topic_id,
         local_id,
-    })
+        secret_key,
+        internal_tx,
+        net_tx,
+        is_dm,
+    )
+    .await?;
+
+    let is_host = owner_id == local_id.to_string();
+    if let Err(e) = room.broadcast_hello(nickname, is_host).await {
+        warn!("join_room('{server_name}'): broadcast_hello: {e:#}");
+    }
+
+    Ok(room)
 }
 
-async fn receive_loop(
-    mut receiver: GossipReceiver,
-    sender: GossipSender,
-    state: Arc<Mutex<RoomState>>,
-    net_tx: NetworkEventTx,
+#[allow(clippy::too_many_arguments)]
+async fn handle_kick_peer(
+    rooms: &mut HashMap<String, ActiveRoom>,
+    gossip: &Gossip,
+    room_keys: &Arc<Mutex<HashMap<String, RoomCrypto>>>,
+    server_name: &str,
+    target_id: &str,
+    local_id: &EndpointId,
+    secret_key: [u8; 32],
     internal_tx: mpsc::Sender<InternalEvent>,
-    server_name: String,
-    local_id: EndpointId,
+    net_tx: &NetworkEventTx,
 ) {
-    info!("receive_loop запущен для '{server_name}'");
     let local_id_str = local_id.to_string();
 
+    let Some(room) = rooms.get(server_name) else {
+        warn!("handle_kick_peer('{server_name}'): комнаты нет");
+        return;
+    };
+
+    let is_owner = {
+        let st = room.state.lock().await;
+        st.owner_id == local_id_str
+    };
+    if !is_owner {
+        net_tx
+            .send(NetworkEvent::Error {
+                server_name: Some(server_name.to_string()),
+                message: "только владелец может кикать".to_string(),
+            })
+            .await
+            .ok();
+        return;
+    }
+
+    let (new_epoch, nickname, banned, history, remaining_peers) = {
+        let st = room.state.lock().await;
+        let new_epoch = st.epoch.wrapping_add(1);
+        let remaining: Vec<String> = st
+            .online_peers
+            .iter()
+            .filter(|p| p.as_str() != target_id && p.as_str() != local_id_str)
+            .cloned()
+            .collect();
+        (
+            new_epoch,
+            st.nickname.clone(),
+            st.banned_peers.clone(),
+            st.history.clone(),
+            remaining,
+        )
+    };
+
+    let _ = room.broadcast_kick(target_id, &local_id_str).await;
+
+    let new_keys = RoomCryptoKeys::generate();
+    let inner_hex = new_keys.inner_hex();
+    let outer_hex = new_keys.outer_hex();
+
+    for peer_str in &remaining_peers {
+        let Ok(peer_ep) = peer_str.parse::<EndpointId>() else {
+            continue;
+        };
+        let Ok(shared) = derive_dm_shared_secret(&secret_key, &peer_ep) else {
+            continue;
+        };
+        let dm_inner: [u8; 32] = blake3::derive_key(B3_DM_INNER, &shared);
+        let dm_outer: [u8; 32] = blake3::derive_key(B3_DM_OUTER, &shared);
+
+        let mut combined = Vec::with_capacity(64);
+        combined.extend_from_slice(new_keys.inner_key());
+        combined.extend_from_slice(new_keys.outer_key());
+
+        let Ok(encrypted) = double_encrypt(&combined, &dm_inner, &dm_outer) else {
+            continue;
+        };
+
+        let kind = RequestKind::Server {
+            server_name: server_name.to_string(),
+        };
+        let mut signed = Vec::new();
+        signed.extend_from_slice(local_id_str.as_bytes());
+        signed.extend_from_slice(nickname.as_bytes());
+        signed.extend_from_slice(&new_epoch.to_le_bytes());
+        if let Ok(kind_bytes) = serde_json::to_vec(&kind) {
+            signed.extend_from_slice(&kind_bytes);
+        }
+        signed.extend_from_slice(&encrypted);
+        let signature = sign_packet(&secret_key, &signed);
+
+        let packet = WirePacket::JoinAccepted {
+            request_id: format!("rotate-{new_epoch}"),
+            kind,
+            from_id: local_id_str.clone(),
+            from_nick: nickname.clone(),
+            epoch: new_epoch,
+            encrypted_room_keys: Some(encrypted),
+            signature,
+        };
+
+        let gossip_cl = gossip.clone();
+        let peer_owned = peer_str.clone();
+        tokio::spawn(async move {
+            send_to_peer_inbox(&gossip_cl, &peer_owned, packet).await;
+        });
+    }
+
+    if let Some(old_room) = rooms.remove(server_name) {
+        old_room.leave().await;
+    }
+
+    {
+        let mut map = room_keys.lock().await;
+        map.insert(
+            server_name.to_string(),
+            RoomCrypto::Server(new_keys.clone()),
+        );
+    }
+
+    net_tx
+        .send(NetworkEvent::RoomKeysRotated {
+            server_name: server_name.to_string(),
+            epoch: new_epoch,
+            inner_room_key_hex: inner_hex,
+            outer_room_key_hex: outer_hex,
+        })
+        .await
+        .ok();
+
+    let mut new_banned = banned;
+    if !new_banned.iter().any(|b| b == target_id) {
+        new_banned.push(target_id.to_string());
+    }
+
+    if let Ok(new_room) = join_room(
+        gossip,
+        room_keys,
+        server_name,
+        &remaining_peers,
+        &nickname,
+        &local_id_str,
+        new_epoch,
+        new_banned,
+        history,
+        Some(new_keys),
+        *local_id,
+        secret_key,
+        internal_tx,
+        net_tx,
+    )
+    .await
+    {
+        rooms.insert(server_name.to_string(), new_room);
+    }
+}
+async fn receive_loop(
+    mut receiver: GossipReceiver,
+    state: Arc<Mutex<RoomState>>,
+    server_name: String,
+    local_id_str: String,
+    internal_tx: mpsc::Sender<InternalEvent>,
+    net_tx: NetworkEventTx,
+) {
     while let Some(event_res) = receiver.next().await {
         match event_res {
             Ok(Event::Received(msg)) => {
-                match serde_json::from_slice::<WirePacket>(&msg.content) {
-                    Ok(WirePacket::Chat(chat)) => {
-                        let is_banned = {
-                            let st = state.lock().await;
-                            st.is_banned(&chat.sender_id)
-                        };
-                        if is_banned {
-                            debug!(
-                                "проигнорировано сообщение от забаненного {}",
-                                chat.sender_id
-                            );
-                            continue;
-                        }
-
-                        let is_new = {
-                            let mut st = state.lock().await;
-                            if st.history.iter().any(|m| m.id == chat.id) {
-                                false
-                            } else {
-                                st.history.push(chat.clone());
-                                true
-                            }
-                        };
-
-                        if is_new {
-                            if net_tx
-                                .send(NetworkEvent::MessageReceived {
-                                    server_name: server_name.clone(),
-                                    message: chat,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        } else {
-                            debug!("пропущен дубликат ChatMessage по id");
-                        }
-                    }
-
-                    Ok(WirePacket::SyncRequest { since_ms }) => {
-                        let msgs: Vec<ChatMessage> = {
-                            let st = state.lock().await;
-                            st.history
-                                .iter()
-                                .filter(|m| m.timestamp_ms > since_ms)
-                                .cloned()
-                                .collect()
-                        };
-                        if !msgs.is_empty() {
-                            let packet = WirePacket::SyncResponse(msgs);
-                            if let Ok(bytes) = serde_json::to_vec(&packet) {
-                                let _ = sender.broadcast(bytes.into()).await;
-                            }
-                        }
-                    }
-
-                    Ok(WirePacket::SyncResponse(msgs)) => {
-                        let mut new_msgs: Vec<ChatMessage> = Vec::new();
-                        {
-                            let mut st = state.lock().await;
-                            for chat in msgs {
-                                if st.is_banned(&chat.sender_id) {
-                                    continue;
-                                }
-                                if !st.history.iter().any(|m| m.id == chat.id) {
-                                    st.history.push(chat.clone());
-                                    new_msgs.push(chat);
-                                }
-                            }
-                        }
-                        for chat in new_msgs {
-                            if net_tx
-                                .send(NetworkEvent::MessageReceived {
-                                    server_name: server_name.clone(),
-                                    message: chat,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-
-                    Ok(WirePacket::Hello {
-                        sender_id,
-                        nickname,
-                    }) => {
-                        if sender_id == local_id_str {
-                            continue;
-                        }
-                        let is_banned = {
-                            let st = state.lock().await;
-                            st.is_banned(&sender_id)
-                        };
-                        if is_banned {
-                            debug!(
-                                "проигнорирован Hello от забаненного {}",
-                                sender_id
-                            );
-                            continue;
-                        }
-
-                        let (is_first_meet, should_reply, is_host, our_nick) = {
-                            let mut st = state.lock().await;
-                            let first =
-                                !st.peer_names.contains_key(&sender_id);
-                            st.peer_names
-                                .insert(sender_id.clone(), nickname.clone());
-                            let should =
-                                !st.hello_sent_to.contains(&sender_id);
-                            if should {
-                                st.hello_sent_to.insert(sender_id.clone());
-                            }
-                            let is_host = st.owner_id == sender_id;
-                            let our_nick = st.nickname.clone();
-                            (first, should, is_host, our_nick)
-                        };
-
-                        if is_first_meet {
-                            let sys = ChatMessage::system(format!(
-                                "{} подключился к серверу",
-                                nickname
-                            ));
-                            let is_new = {
-                                let mut st = state.lock().await;
-                                if !st.history.iter().any(|m| m.id == sys.id) {
-                                    st.history.push(sys.clone());
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if is_new {
-                                if net_tx
-                                    .send(NetworkEvent::MessageReceived {
-                                        server_name: server_name.clone(),
-                                        message: sys,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-
-                        let peer = PeerInfo::new(
-                            sender_id.clone(),
-                            nickname.clone(),
-                            is_host,
-                        );
-                        if net_tx
-                            .send(NetworkEvent::PeerUpdated {
-                                server_name: server_name.clone(),
-                                peer,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-
-                        if should_reply {
-                            let hello = WirePacket::Hello {
-                                sender_id: local_id_str.clone(),
-                                nickname: our_nick,
-                            };
-                            if let Ok(bytes) = serde_json::to_vec(&hello) {
-                                let _ = sender.broadcast(bytes.into()).await;
-                            }
-                        }
-                    }
-
-                    Ok(WirePacket::KickPeer {
-                        target_id,
-                        new_epoch,
-                        owner_id,
-                    }) => {
-                        let is_owner = {
-                            let st = state.lock().await;
-                            st.owner_id == owner_id
-                        };
-                        if !is_owner {
-                            warn!(
-                                "KickPeer от не-владельца {owner_id} — игнорируем"
-                            );
-                            continue;
-                        }
-
-                        if target_id == local_id_str {
-                            info!("нас кикнули из '{server_name}'");
-                            let _ = internal_tx
-                                .send(InternalEvent::Kicked {
-                                    server_name: server_name.clone(),
-                                })
-                                .await;
-                            return;
-                        }
-
-                        let target_name = {
-                            let st = state.lock().await;
-                            st.peer_names
-                                .get(&target_id)
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    short_id_string(&target_id)
-                                })
-                        };
-
-                        let sys_msg = ChatMessage::system(format!(
-                            "{} был выгнан с сервера",
-                            target_name
-                        ));
-
-                        {
-                            let mut st = state.lock().await;
-                            st.add_banned(&target_id);
-                            st.epoch = new_epoch;
-                            st.history.push(sys_msg.clone());
-                        }
-
-                        let _ = net_tx
-                            .send(NetworkEvent::MessageReceived {
-                                server_name: server_name.clone(),
-                                message: sys_msg,
-                            })
-                            .await;
-
-                        let _ = internal_tx
-                            .send(InternalEvent::Resubscribe {
-                                server_name: server_name.clone(),
-                                new_epoch,
-                            })
-                            .await;
-
-                        let _ = net_tx
-                            .send(NetworkEvent::EpochUpdated {
-                                server_name: server_name.clone(),
-                                epoch: new_epoch,
-                            })
-                            .await;
-                    }
-
-                    Ok(WirePacket::VoiceState {
-                        sender_id,
-                        in_voice,
-                    }) => {
-                        if sender_id == local_id_str {
-                            continue;
-                        }
-                        let is_banned = {
-                            let st = state.lock().await;
-                            st.is_banned(&sender_id)
-                        };
-                        if is_banned {
-                            debug!(
-                                "проигнорирован VoiceState от забаненного {sender_id}"
-                            );
-                            continue;
-                        }
-
-                        if net_tx
-                            .send(NetworkEvent::PeerVoiceState {
-                                server_name: server_name.clone(),
-                                peer_id: sender_id,
-                                in_voice,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-
-                    Ok(_) => {
-                        debug!(
-                            "receive_loop('{server_name}'): проигнорирован не-комнатный WirePacket"
-                        );
-                    }
-
-                    Err(e) => {
-                        warn!("не удалось десериализовать WirePacket: {e:#}");
-                    }
-                }
-            }
-
-            Ok(Event::NeighborUp(peer_id)) => {
-                let pid = peer_id.to_string();
-                if pid == local_id_str {
+                let Ok(packet) = serde_json::from_slice::<WirePacket>(&msg.content) else {
                     continue;
-                }
-
-                let (is_banned, is_host) = {
-                    let st = state.lock().await;
-                    (st.is_banned(&pid), st.owner_id == pid)
                 };
-                if is_banned {
-                    debug!("проигнорирован NeighborUp от забаненного {pid}");
-                    continue;
-                }
 
+                if let WirePacket::EncryptedEnvelope {
+                    sender_id,
+                    epoch,
+                    msg_n,
+                    ciphertext,
+                    signature,
+                    ..
+                } = packet
                 {
-                    let mut st = state.lock().await;
-                    st.add_known(&pid);
-                    st.add_online(&pid);
-                }
-
-                let peer = PeerInfo::new(pid.clone(), pid.clone(), is_host);
-                if net_tx
-                    .send(NetworkEvent::PeerJoined {
-                        server_name: server_name.clone(),
-                        peer,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-
-                let (should_send_hello, our_nick) = {
-                    let mut st = state.lock().await;
-                    let should = !st.hello_sent_to.contains(&pid);
-                    if should {
-                        st.hello_sent_to.insert(pid.clone());
-                    }
-                    (should, st.nickname.clone())
-                };
-                if should_send_hello {
-                    let hello = WirePacket::Hello {
-                        sender_id: local_id_str.clone(),
-                        nickname: our_nick,
+                    let Ok(sender_parsed) = sender_id.parse::<EndpointId>() else {
+                        continue;
                     };
-                    if let Ok(bytes) = serde_json::to_vec(&hello) {
-                        let _ = sender.broadcast(bytes.into()).await;
-                    }
-                }
 
-                let since_ms = {
-                    let st = state.lock().await;
-                    st.history
-                        .iter()
-                        .map(|m| m.timestamp_ms)
-                        .max()
-                        .unwrap_or(0)
-                };
-                let packet = WirePacket::SyncRequest { since_ms };
-                if let Ok(bytes) = serde_json::to_vec(&packet) {
-                    let _ = sender.broadcast(bytes.into()).await;
+                    let mut signed = Vec::new();
+                    signed.extend_from_slice(sender_id.as_bytes());
+                    signed.extend_from_slice(&epoch.to_le_bytes());
+                    signed.extend_from_slice(&msg_n.to_le_bytes());
+                    signed.extend_from_slice(&ciphertext);
+                    if !verify_packet(&sender_parsed, &signed, &signature) {
+                        warn!("receive_loop('{server_name}'): неверная подпись от {sender_id}");
+                        continue;
+                    }
+
+                    let (inner, outer) = {
+                        let st = state.lock().await;
+                        match (st.crypto.inner(), st.crypto.outer()) {
+                            (Some(i), Some(o)) => (*i, *o),
+                            _ => continue,
+                        }
+                    };
+
+                    let Ok(plain) = double_decrypt(&ciphertext, &inner, &outer) else {
+                        warn!("receive_loop('{server_name}'): double_decrypt от {sender_id}");
+                        continue;
+                    };
+
+                    let Ok(payload) = serde_json::from_slice::<InnerWirePayload>(&plain) else {
+                        continue;
+                    };
+
+                    apply_inner_payload(
+                        payload,
+                        &state,
+                        &server_name,
+                        &sender_id,
+                        &local_id_str,
+                        &internal_tx,
+                        &net_tx,
+                    )
+                    .await;
                 }
             }
-
-            Ok(Event::NeighborDown(peer_id)) => {
-                let pid = peer_id.to_string();
-                let name = {
-                    let mut st = state.lock().await;
-                    st.remove_online(&pid);
-                    let n = st
-                        .peer_names
-                        .remove(&pid)
-                        .unwrap_or_else(|| short_id_string(&pid));
-                    st.hello_sent_to.remove(&pid);
-                    n
-                };
-
-                let sys_msg =
-                    ChatMessage::system(format!("{} покинул сервер", name));
+            Ok(Event::NeighborDown(peer)) => {
+                let peer_str = peer.to_string();
                 {
                     let mut st = state.lock().await;
-                    st.history.push(sys_msg.clone());
+                    st.remove_online(&peer_str);
                 }
-
-                if net_tx
-                    .send(NetworkEvent::MessageReceived {
-                        server_name: server_name.clone(),
-                        message: sys_msg,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-
-                if net_tx
+                let _ = net_tx
                     .send(NetworkEvent::PeerLeft {
                         server_name: server_name.clone(),
-                        peer_id: pid,
+                        peer_id: peer_str,
                     })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-
-            Ok(Event::Lagged) => {
-                warn!("gossip receiver отстал для '{server_name}'");
-                let _ = net_tx
-                    .send(NetworkEvent::Status(format!(
-                        "сетевой слой отстал для '{server_name}'"
-                    )))
                     .await;
             }
-
-            Ok(_) => {
-                // Event помечен #[non_exhaustive].
-            }
-
+            Ok(_) => {}
             Err(e) => {
-                error!(
-                    "ошибка GossipReceiver для '{server_name}': {e:#}"
-                );
-                let _ = net_tx
-                    .send(NetworkEvent::Error {
-                        server_name: Some(server_name.clone()),
-                        message: format!("ошибка приёма gossip: {e:#}"),
-                    })
-                    .await;
+                error!("receive_loop('{server_name}'): ошибка GossipReceiver: {e:#}");
                 break;
             }
         }
     }
-
-    info!("receive_loop завершён для '{server_name}'");
 }
-    
+
+async fn apply_inner_payload(
+    payload: InnerWirePayload,
+    state: &Arc<Mutex<RoomState>>,
+    server_name: &str,
+    sender_id: &str,
+    local_id_str: &str,
+    internal_tx: &mpsc::Sender<InternalEvent>,
+    net_tx: &NetworkEventTx,
+) {
+    match payload {
+        InnerWirePayload::Hello { name, is_host } => {
+            let is_new = {
+                let mut st = state.lock().await;
+                let is_new = !st.peer_names.contains_key(sender_id);
+                st.peer_names.insert(sender_id.to_string(), name.clone());
+                st.add_known(sender_id);
+                st.add_online(sender_id);
+                is_new
+            };
+            let peer = PeerInfo {
+                id: sender_id.to_string(),
+                name,
+                is_host,
+            };
+            if is_new {
+                let _ = net_tx
+                    .send(NetworkEvent::PeerJoined {
+                        server_name: server_name.to_string(),
+                        peer,
+                    })
+                    .await;
+            } else {
+                let _ = net_tx
+                    .send(NetworkEvent::PeerUpdated {
+                        server_name: server_name.to_string(),
+                        peer,
+                    })
+                    .await;
+            }
+        }
+        InnerWirePayload::Chat { message } => {
+            let is_new = {
+                let mut st = state.lock().await;
+                if st.history.iter().any(|m| m.id == message.id) {
+                    false
+                } else {
+                    st.history.push(message.clone());
+                    true
+                }
+            };
+            if is_new {
+                let _ = net_tx
+                    .send(NetworkEvent::MessageReceived {
+                        server_name: server_name.to_string(),
+                        message,
+                    })
+                    .await;
+            }
+        }
+        InnerWirePayload::HistorySync { messages } => {
+            let mut st = state.lock().await;
+            for m in messages {
+                if !st.history.iter().any(|x| x.id == m.id) {
+                    st.history.push(m);
+                }
+            }
+        }
+        InnerWirePayload::Kick { target_id, .. } => {
+            if target_id == local_id_str {
+                let _ = internal_tx
+                    .send(InternalEvent::Kicked {
+                        server_name: server_name.to_string(),
+                    })
+                    .await;
+            } else {
+                {
+                    let mut st = state.lock().await;
+                    st.add_banned(&target_id);
+                    st.remove_online(&target_id);
+                }
+                let _ = net_tx
+                    .send(NetworkEvent::PeerLeft {
+                        server_name: server_name.to_string(),
+                        peer_id: target_id,
+                    })
+                    .await;
+            }
+        }
+        InnerWirePayload::VoiceState { peer_id, in_voice } => {
+            let _ = net_tx
+                .send(NetworkEvent::PeerVoiceState {
+                    server_name: server_name.to_string(),
+                    peer_id,
+                    in_voice,
+                })
+                .await;
+        }
+    }
+}
