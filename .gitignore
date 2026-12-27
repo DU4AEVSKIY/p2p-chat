@@ -1,3 +1,6 @@
 /target
 messenger_data.json
 messenger_data.json.tmp
+
+*.bak
+*.exe

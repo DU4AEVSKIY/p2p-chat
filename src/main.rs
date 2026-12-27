@@ -17,7 +17,88 @@ use channels::create_channels;
 use network::run_network;
 use storage::Storage;
 
+fn ensure_network_ready() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let marker = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("p2p_messenger")
+        .join(".netfix_done");
+
+    // Свежая проверка DNS через nslookup (обходит кэш Windows)
+    let dns_ok = || -> bool {
+        match Command::new("nslookup").arg("dns.iroh.link").output() {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                // iroh DNS отдаёт 49.13.207.244 (IPv4) или 2a01:4f8:...
+                output.status.success()
+                    && (stdout.contains("49.13.207.244") || stdout.contains("2a01:4f8"))
+            }
+            Err(_) => false,
+        }
+    };
+
+    eprintln!("[NETFIX] enter: dns_ok={} marker_exists={}", dns_ok(), marker.exists());
+
+    if dns_ok() || marker.exists() {
+        eprintln!("[NETFIX] early return");
+        return;
+    }
+
+    let ps_ask = "Add-Type -AssemblyName PresentationFramework; \
+        $r = [System.Windows.MessageBox]::Show(\
+            'Для работы приложения нужно однократно настроить сеть (zapret/DNS). Продолжить?',\
+            'p2p-chat', 'OKCancel', 'Question'); \
+        if ($r -eq 'OK') { exit 0 } else { exit 1 }";
+
+    let ok = Command::new("powershell")
+        .args(["-NoProfile", "-Command", ps_ask])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    eprintln!("[NETFIX] dialog result: {}", ok);
+    if !ok {
+        return;
+    }
+
+    let Some(helper) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("p2p_chat_netfix.exe")))
+    else {
+        eprintln!("[NETFIX] helper path not resolved");
+        return;
+    };
+    eprintln!("[NETFIX] helper path: {:?}, exists={}", helper, helper.exists());
+    if !helper.exists() {
+        eprintln!("[NETFIX] p2p_chat_netfix.exe not found");
+        return;
+    }
+
+    let ps_run = format!(
+        "Start-Process -FilePath '{}' -Verb RunAs -Wait",
+        helper.display().to_string().replace('\'', "''")
+    );
+    let res = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps_run])
+        .status();
+    eprintln!("[NETFIX] helper launch status: {:?}", res);
+    eprintln!("[NETFIX] after helper: dns_ok={}", dns_ok());
+
+    if dns_ok() {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&marker, b"ok");
+        eprintln!("[NETFIX] marker written");
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    ensure_network_ready();
+
     tracing_subscriber::fmt::init();
 
     let (secret_key, input_device, output_device, output_vol, noise_gate, mic_gain, echo_cancel) = {
@@ -68,7 +149,7 @@ fn main() -> eframe::Result<()> {
         "P2P Messenger",
         options,
         Box::new(move |_cc| {
-                      let app = MessengerApp::new(ui_tx, net_rx, audio_handle, secret_key)
+            let app = MessengerApp::new(ui_tx, net_rx, audio_handle, secret_key)
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
             Ok(Box::new(app))
         }),

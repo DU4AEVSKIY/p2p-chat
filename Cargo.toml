@@ -3,6 +3,13 @@ name = "p2p-messenger"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"
+[[bin]]
+name = "p2p_messenger"
+path = "src/main.rs"
+
+[[bin]]
+name = "p2p_chat_netfix"
+path = "src/bin/netfix.rs"
 
 [dependencies]
 # UI
